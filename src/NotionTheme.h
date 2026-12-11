@@ -1,0 +1,52 @@
+#pragma once
+
+#include <QColor>
+#include <QPalette>
+#include <QString>
+
+class QApplication;
+
+struct NotionPalette {
+    bool isDark{false};
+
+    QColor canvasBg;      // Main page / topbar background (#FFFFFF / #191919)
+    QColor sidebarBg;     // Warm sidebar background (#F7F7F5 / #202020)
+    QColor elevatedBg;    // Popups, cards, command palette (#FFFFFF / #252525)
+    QColor subtleBg;      // Hover pills, code inline bg (#EFEFED / #2C2C2C)
+    QColor activeBg;      // Selected sidebar item (#EAEAE7 / #333333)
+    QColor border;        // Subtle 1px dividers (#E9E9E7 / #2F2F2F)
+    QColor strongBorder;  // Popup/card outlines (#DFDFDC / #3B3B3B)
+
+    QColor textPrimary;   // Main Notion ink (#37352F / #D4D4D4)
+    QColor textSecondary; // Muted labels (#787774 / #9B9A97)
+    QColor textTertiary;  // Subtle placeholders & hints (#9B9A97 / #6E6D6A)
+
+    QColor accent;        // Notion primary action blue (#2383E2 / #2EAADC)
+    QColor accentHover;   // Primary button hover (#1B6EC2 / #2383E2)
+    QColor danger;        // Destructive hover (#EB5757)
+    QColor starGold;      // Favorite star (#DFAB01)
+};
+
+struct NotionTagColors {
+    QColor bg;
+    QColor fg;
+};
+
+class NotionTheme final
+{
+public:
+    // Computes authentic Notion color tokens aligned with KDE Plasma's Breeze Light or Dark palette.
+    [[nodiscard]] static NotionPalette paletteFor(const QPalette& systemPalette);
+
+    // Deterministic Notion pastel pill colors (tags, status badges, Kanban headers).
+    [[nodiscard]] static NotionTagColors tagColors(const QString& seed, bool isDark);
+
+    // Generates a clean, Breeze-harmonized Notion stylesheet (thin scrollbars, flat splitters, rounded menus).
+    [[nodiscard]] static QString buildAppStyleSheet(const NotionPalette& np);
+
+    // Applies the global Notion stylesheet cleanly to the running QApplication.
+    static void applyToApplication(QApplication& app);
+
+    // Returns the preferred proportional sans-serif font for Notion-style prose on Fedora KDE.
+    [[nodiscard]] static QString preferredProseFontFamily();
+};

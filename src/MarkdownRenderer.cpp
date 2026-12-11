@@ -1,5 +1,7 @@
 #include "MarkdownRenderer.h"
 
+#include "NotionTheme.h"
+
 #include <md4c-html.h>
 
 #include <QByteArray>
@@ -14,16 +16,6 @@
 #include <string>
 
 namespace {
-
-QColor blendColor(const QColor& a, const QColor& b, qreal t)
-{
-    const qreal clamped = std::clamp(t, 0.0, 1.0);
-    return QColor::fromRgbF(
-        a.redF() * (1.0 - clamped) + b.redF() * clamped,
-        a.greenF() * (1.0 - clamped) + b.greenF() * clamped,
-        a.blueF() * (1.0 - clamped) + b.blueF() * clamped,
-        1.0);
-}
 
 void md4cOutputCallback(const MD_CHAR* chunk, MD_SIZE size, void* userdata)
 {
@@ -218,66 +210,56 @@ QString MarkdownRenderer::renderBodyFragment(const QString& markdown) const
         R"(<input type="checkbox" class="task-list-item-checkbox" disabled />)",
         R"(<span class="task-unchecked">&#9744;</span>&nbsp;)");
 
+    // Style Notion-style callout blockquotes (> [!NOTE], > [!TIP], > [!WARNING], > [!INFO]).
+    replaceAllInPlace(
+        html,
+        "<blockquote>\n<p>[!NOTE]",
+        R"(<blockquote class="callout callout-note"><p><strong class="callout-label">&#128161; Note</strong><br>)");
+    replaceAllInPlace(
+        html,
+        "<blockquote>\n<p>[!TIP]",
+        R"(<blockquote class="callout callout-tip"><p><strong class="callout-label">&#9989; Tip</strong><br>)");
+    replaceAllInPlace(
+        html,
+        "<blockquote>\n<p>[!WARNING]",
+        R"(<blockquote class="callout callout-warning"><p><strong class="callout-label">&#9888; Warning</strong><br>)");
+    replaceAllInPlace(
+        html,
+        "<blockquote>\n<p>[!INFO]",
+        R"(<blockquote class="callout callout-note"><p><strong class="callout-label">&#8505; Info</strong><br>)");
+
     return QString::fromUtf8(html.data(), static_cast<qsizetype>(html.size()));
 }
 
 QString MarkdownRenderer::buildStyleSheet(const QPalette& palette)
 {
-    const QColor base = palette.color(QPalette::Base);
-    const QColor text = palette.color(QPalette::Text);
-    const QColor link = palette.color(QPalette::Link);
-    const QColor highlight = palette.color(QPalette::Highlight);
-    const bool darkMode = base.lightnessF() < 0.5;
+    const NotionPalette np = NotionTheme::paletteFor(palette);
+    const QColor inlineCodeInk = np.isDark ? QColor(QStringLiteral("#FF7B72")) : QColor(QStringLiteral("#EB5757"));
+    const QColor codeBlockBg = np.isDark ? QColor(QStringLiteral("#232323")) : QColor(QStringLiteral("#F7F6F3"));
+    const QColor tableHeaderBg = np.sidebarBg;
+    const QColor quoteBg = np.isDark ? QColor(QStringLiteral("#252525")) : QColor(QStringLiteral("#F7F6F3"));
 
-    const QColor mutedText = blendColor(text, base, darkMode ? 0.32 : 0.38);
-    const QColor borderColor = blendColor(text, base, darkMode ? 0.78 : 0.82);
-    const QColor codeBg = darkMode
-        ? blendColor(base, QColor(255, 255, 255), 0.08)
-        : blendColor(base, QColor(0, 0, 0), 0.05);
-    const QColor tableHeaderBg = darkMode
-        ? blendColor(base, QColor(255, 255, 255), 0.06)
-        : blendColor(base, QColor(0, 0, 0), 0.04);
-    const QColor quoteBg = darkMode
-        ? blendColor(base, QColor(255, 255, 255), 0.04)
-        : blendColor(base, QColor(0, 0, 0), 0.03);
-
-    QColor accentColor = link.isValid() ? link : highlight;
-    if (darkMode && accentColor.lightnessF() < 0.60) {
-        accentColor = blendColor(accentColor, QColor(255, 255, 255), 0.35);
-    } else if (!darkMode && accentColor.lightnessF() > 0.48) {
-        accentColor = blendColor(accentColor, QColor(0, 0, 0), 0.20);
-    }
-
-    const QString sansFamily = QFontDatabase::systemFont(QFontDatabase::GeneralFont).family();
+    const QString sansFamily = NotionTheme::preferredProseFontFamily();
     const QString monoFamily = QFontDatabase::systemFont(QFontDatabase::FixedFont).family();
 
     QString css = QStringLiteral(R"(
 body {
     font-family: "@SANS@", sans-serif;
-    font-size: 11pt;
+    font-size: 11.5pt;
+    line-height: 1.6;
     color: @TEXT@;
     background-color: @BASE@;
-    margin: 20px 26px;
+    margin: 24px 32px;
 }
 h1, h2, h3, h4, h5, h6 {
     color: @TEXT@;
     font-weight: 700;
-    margin-top: 18px;
+    margin-top: 22px;
     margin-bottom: 8px;
 }
-h1 {
-    font-size: 20pt;
-    color: @ACCENT@;
-    border-bottom: 1px solid @BORDER@;
-    padding-bottom: 4px;
-}
-h2 {
-    font-size: 16pt;
-    color: @ACCENT@;
-    border-bottom: 1px solid @BORDER@;
-    padding-bottom: 3px;
-}
-h3 { font-size: 13.5pt; }
+h1 { font-size: 22pt; }
+h2 { font-size: 17pt; }
+h3 { font-size: 14pt; }
 h4 { font-size: 12pt; }
 h5, h6 { font-size: 11pt; color: @MUTED@; }
 p {
@@ -285,7 +267,7 @@ p {
     margin-bottom: 10px;
 }
 a {
-    color: @ACCENT@;
+    color: @TEXT@;
     text-decoration: underline;
 }
 ul, ol {
@@ -299,24 +281,29 @@ blockquote {
     margin: 10px 0 12px 0;
     padding: 8px 14px;
     color: @MUTED@;
-    background-color: @QUOTE_BG@;
-    font-style: italic;
+    border-left: 3px solid @TEXT@;
+    background-color: transparent;
 }
 code {
     font-family: "@MONO@", monospace;
     font-size: 10pt;
+    color: @CODE_INK@;
     background-color: @CODE_BG@;
-    padding: 1px 4px;
+    padding: 2px 5px;
+    border-radius: 3px;
 }
 pre {
     font-family: "@MONO@", monospace;
     font-size: 10pt;
-    background-color: @CODE_BG@;
-    padding: 10px 12px;
-    margin: 10px 0 12px 0;
+    color: @TEXT@;
+    background-color: @CODE_BLOCK_BG@;
+    padding: 14px 16px;
+    margin: 12px 0;
     white-space: pre-wrap;
+    border-radius: 6px;
 }
 pre code {
+    color: @TEXT@;
     background-color: transparent;
     padding: 0;
 }
@@ -327,17 +314,18 @@ table {
 }
 th, td {
     border: 1px solid @BORDER@;
-    padding: 6px 10px;
+    padding: 7px 10px;
     text-align: left;
 }
 th {
     background-color: @TABLE_HEADER_BG@;
-    font-weight: 700;
+    color: @MUTED@;
+    font-weight: 600;
 }
 hr {
     border: 0;
     border-top: 1px solid @BORDER@;
-    margin: 16px 0;
+    margin: 18px 0;
 }
 del {
     color: @MUTED@;
@@ -350,17 +338,48 @@ del {
     color: @MUTED@;
     font-weight: 700;
 }
+blockquote.callout {
+    font-style: normal;
+    color: @TEXT@;
+    background-color: @QUOTE_BG@;
+    border-left: none;
+    border-radius: 6px;
+    padding: 12px 16px;
+}
+blockquote.callout-tip {
+    background-color: @QUOTE_BG@;
+    border-left: 3px solid #2B8A5B;
+}
+blockquote.callout-warning {
+    background-color: @QUOTE_BG@;
+    border-left: 3px solid #D97706;
+}
+.callout-label {
+    color: @TEXT@;
+}
+details {
+    margin: 8px 0 10px 0;
+    padding: 8px 12px;
+    background-color: @QUOTE_BG@;
+    border-radius: 6px;
+}
+summary {
+    font-weight: 600;
+    margin-bottom: 4px;
+}
 )");
 
     css.replace(QStringLiteral("@SANS@"), sansFamily);
     css.replace(QStringLiteral("@MONO@"), monoFamily);
-    css.replace(QStringLiteral("@TEXT@"), text.name());
-    css.replace(QStringLiteral("@BASE@"), base.name());
-    css.replace(QStringLiteral("@ACCENT@"), accentColor.name());
-    css.replace(QStringLiteral("@BORDER@"), borderColor.name());
-    css.replace(QStringLiteral("@MUTED@"), mutedText.name());
+    css.replace(QStringLiteral("@TEXT@"), np.textPrimary.name());
+    css.replace(QStringLiteral("@BASE@"), np.canvasBg.name());
+    css.replace(QStringLiteral("@ACCENT@"), np.accent.name());
+    css.replace(QStringLiteral("@BORDER@"), np.border.name());
+    css.replace(QStringLiteral("@MUTED@"), np.textSecondary.name());
     css.replace(QStringLiteral("@QUOTE_BG@"), quoteBg.name());
-    css.replace(QStringLiteral("@CODE_BG@"), codeBg.name());
+    css.replace(QStringLiteral("@CODE_INK@"), inlineCodeInk.name());
+    css.replace(QStringLiteral("@CODE_BG@"), np.subtleBg.name());
+    css.replace(QStringLiteral("@CODE_BLOCK_BG@"), codeBlockBg.name());
     css.replace(QStringLiteral("@TABLE_HEADER_BG@"), tableHeaderBg.name());
     return css;
 }

@@ -3,29 +3,43 @@
 #include "BacklinksPanel.h"
 #include "FindReplaceBar.h"
 #include "MarkdownHighlighter.h"
+#include "NotionIcons.h"
+#include "NotionTheme.h"
+#include "PageHeaderWidget.h"
+#include "PageMetadata.h"
 #include "QuickSwitcherDialog.h"
 #include "SheetIO.h"
 #include "SheetWidget.h"
 #include "TemplateManager.h"
+#include "TrashDialog.h"
 #include "VaultIndex.h"
 #include "VaultSidebar.h"
 
 #include <QAction>
 #include <QApplication>
 #include <QCloseEvent>
+#include <QColor>
 #include <QDir>
+#include <QDockWidget>
 #include <QEvent>
 #include <QFile>
+#include <QFileDialog>
 #include <QFileInfo>
 #include <QFont>
 #include <QFontMetricsF>
+#include <QFrame>
+#include <QHBoxLayout>
 #include <QIcon>
 #include <QKeySequence>
 #include <QLabel>
+#include <QLayoutItem>
 #include <QLineEdit>
 #include <QMenu>
 #include <QMenuBar>
 #include <QMessageBox>
+#include <QPalette>
+#include <QPlainTextEdit>
+#include <QPushButton>
 #include <QSaveFile>
 #include <QScrollBar>
 #include <QSettings>
@@ -39,7 +53,7 @@
 #include <QTextCursor>
 #include <QTextDocument>
 #include <QTimer>
-#include <QToolBar>
+#include <QToolButton>
 #include <QUrl>
 #include <QVBoxLayout>
 #include <QWidget>
@@ -51,6 +65,8 @@ namespace {
 constexpr auto kSettingsGeometryKey = "window/geometry";
 constexpr auto kSettingsMainSplitterKey = "window/mainSplitter";
 constexpr auto kSettingsEditorZoomKey = "editor/zoomDelta";
+constexpr auto kSettingsFullWidthKey = "editor/fullWidth";
+constexpr auto kSettingsShowMenuBarKey = "window/showMenuBar";
 constexpr auto kSettingsLastActiveFileKey = "session/lastActiveFile";
 constexpr int kEditorTabSpaces = 4;
 
@@ -87,14 +103,14 @@ bool isSupportedDocumentFile(const QString& filePath)
 MainWindow::MainWindow(QWidget* parent)
     : QMainWindow(parent)
 {
-    resize(1260, 800);
+    resize(1320, 840);
 
     m_vaultIndex = new VaultIndex(this);
     connect(m_vaultIndex, &VaultIndex::indexUpdated, this, &MainWindow::refreshBacklinksIfVisible);
 
     setupCentralWorkspace();
     setupBacklinksDock();
-    setupActionsAndToolbar();
+    setupActionsAndMenus();
     setupStatusBar();
 
     m_previewDebounceTimer = new QTimer(this);
@@ -107,11 +123,99 @@ MainWindow::MainWindow(QWidget* parent)
     m_wordCountTimer->setInterval(kWordCountDebounceMs);
     connect(m_wordCountTimer, &QTimer::timeout, this, &MainWindow::updateMarkdownStatsNow);
 
+    applyNotionChromeStyles();
     restoreWindowState();
     m_sidebar->restoreLastVault();
 
+    updateBreadcrumbs();
+    updateFavoriteButtonState();
     updateActionStates();
     updateWindowTitle();
+}
+
+void MainWindow::setupTopBar(QWidget* parent)
+{
+    m_topBar = new QFrame(parent);
+    m_topBar->setObjectName(QStringLiteral("NotionTopBar"));
+    m_topBar->setAttribute(Qt::WA_StyledBackground, true);
+    m_topBar->setFixedHeight(44);
+
+    auto* barLayout = new QHBoxLayout(m_topBar);
+    barLayout->setContentsMargins(10, 4, 12, 4);
+    barLayout->setSpacing(3);
+
+    m_sidebarToggleBtn = new QToolButton(m_topBar);
+    m_sidebarToggleBtn->setObjectName(QStringLiteral("NotionTopBarBtn"));
+    m_sidebarToggleBtn->setCheckable(true);
+    m_sidebarToggleBtn->setChecked(true);
+    m_sidebarToggleBtn->setAutoRaise(true);
+    m_sidebarToggleBtn->setFixedSize(28, 28);
+    m_sidebarToggleBtn->setIconSize(QSize(16, 16));
+    m_sidebarToggleBtn->setCursor(Qt::PointingHandCursor);
+    m_sidebarToggleBtn->setToolTip(tr("Toggle sidebar (Ctrl+\\)"));
+
+    m_navBackBtn = new QToolButton(m_topBar);
+    m_navBackBtn->setObjectName(QStringLiteral("NotionTopBarBtn"));
+    m_navBackBtn->setAutoRaise(true);
+    m_navBackBtn->setFixedSize(26, 28);
+    m_navBackBtn->setIconSize(QSize(15, 15));
+    m_navBackBtn->setCursor(Qt::PointingHandCursor);
+    m_navBackBtn->setToolTip(tr("Back (Alt+Left)"));
+
+    m_navForwardBtn = new QToolButton(m_topBar);
+    m_navForwardBtn->setObjectName(QStringLiteral("NotionTopBarBtn"));
+    m_navForwardBtn->setAutoRaise(true);
+    m_navForwardBtn->setFixedSize(26, 28);
+    m_navForwardBtn->setIconSize(QSize(15, 15));
+    m_navForwardBtn->setCursor(Qt::PointingHandCursor);
+    m_navForwardBtn->setToolTip(tr("Forward (Alt+Right)"));
+
+    m_breadcrumbContainer = new QWidget(m_topBar);
+    m_breadcrumbContainer->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    m_breadcrumbLayout = new QHBoxLayout(m_breadcrumbContainer);
+    m_breadcrumbLayout->setContentsMargins(6, 0, 6, 0);
+    m_breadcrumbLayout->setSpacing(3);
+
+    m_favoriteBtn = new QToolButton(m_topBar);
+    m_favoriteBtn->setObjectName(QStringLiteral("NotionTopBarBtn"));
+    m_favoriteBtn->setAutoRaise(true);
+    m_favoriteBtn->setFixedSize(28, 28);
+    m_favoriteBtn->setIconSize(QSize(16, 16));
+    m_favoriteBtn->setCursor(Qt::PointingHandCursor);
+    m_favoriteBtn->setToolTip(tr("Add or remove this page from Favorites"));
+    connect(m_favoriteBtn, &QToolButton::clicked, this, &MainWindow::onFavoriteButtonClicked);
+
+    m_previewBtn = new QToolButton(m_topBar);
+    m_previewBtn->setObjectName(QStringLiteral("NotionTopBarBtn"));
+    m_previewBtn->setAutoRaise(true);
+    m_previewBtn->setIconSize(QSize(15, 15));
+    m_previewBtn->setCursor(Qt::PointingHandCursor);
+    m_previewBtn->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+
+    m_backlinksBtn = new QToolButton(m_topBar);
+    m_backlinksBtn->setObjectName(QStringLiteral("NotionTopBarBtn"));
+    m_backlinksBtn->setAutoRaise(true);
+    m_backlinksBtn->setIconSize(QSize(15, 15));
+    m_backlinksBtn->setCursor(Qt::PointingHandCursor);
+    m_backlinksBtn->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+
+    m_pageMenuBtn = new QToolButton(m_topBar);
+    m_pageMenuBtn->setObjectName(QStringLiteral("NotionTopBarBtn"));
+    m_pageMenuBtn->setAutoRaise(true);
+    m_pageMenuBtn->setFixedSize(28, 28);
+    m_pageMenuBtn->setIconSize(QSize(16, 16));
+    m_pageMenuBtn->setCursor(Qt::PointingHandCursor);
+    m_pageMenuBtn->setPopupMode(QToolButton::InstantPopup);
+    m_pageMenuBtn->setToolTip(tr("Page & workspace options"));
+
+    barLayout->addWidget(m_sidebarToggleBtn);
+    barLayout->addWidget(m_navBackBtn);
+    barLayout->addWidget(m_navForwardBtn);
+    barLayout->addWidget(m_breadcrumbContainer, 1);
+    barLayout->addWidget(m_favoriteBtn);
+    barLayout->addWidget(m_previewBtn);
+    barLayout->addWidget(m_backlinksBtn);
+    barLayout->addWidget(m_pageMenuBtn);
 }
 
 void MainWindow::setupCentralWorkspace()
@@ -120,29 +224,77 @@ void MainWindow::setupCentralWorkspace()
     m_mainSplitter->setChildrenCollapsible(false);
 
     m_sidebar = new VaultSidebar(m_mainSplitter);
+    m_sidebar->setVaultIndex(m_vaultIndex);
     connect(m_sidebar, &VaultSidebar::vaultChanged, this, &MainWindow::onVaultChanged);
     connect(m_sidebar, &VaultSidebar::fileSelected, this, &MainWindow::onFileSelected);
     connect(m_sidebar, &VaultSidebar::noteCreated, this, &MainWindow::onNoteCreatedInSidebar);
+    connect(m_sidebar, &VaultSidebar::quickSearchRequested, this, &MainWindow::openQuickSwitcher);
     connect(m_sidebar, &VaultSidebar::newFromTemplateRequested, this, &MainWindow::createNoteFromTemplate);
     connect(m_sidebar,
             &VaultSidebar::newSheetFromTemplateRequested,
             this,
             &MainWindow::createSheetFromTemplate);
+    connect(m_sidebar, &VaultSidebar::openTrashRequested, this, &MainWindow::openTrashDialog);
+    connect(m_sidebar, &VaultSidebar::fileRenamed, this, &MainWindow::onFileRenamedInSidebar);
+    connect(m_sidebar, &VaultSidebar::fileMovedToTrash, this, &MainWindow::onFileMovedToTrashInSidebar);
+    connect(m_sidebar, &VaultSidebar::favoriteToggledOnDisk, this, &MainWindow::onFavoriteToggledOnDisk);
 
-    // Multi-view workspace stack: index 0 = Markdown editor/preview, index 1 = SheetWidget.
-    m_workspaceStack = new QStackedWidget(m_mainSplitter);
+    // Right pane: Notion top breadcrumb bar + workspace stack
+    auto* rightPane = new QWidget(m_mainSplitter);
+    auto* rightLayout = new QVBoxLayout(rightPane);
+    rightLayout->setContentsMargins(0, 0, 0, 0);
+    rightLayout->setSpacing(0);
 
+    setupTopBar(rightPane);
+    rightLayout->addWidget(m_topBar);
+
+    // Multi-view workspace stack:
+    // index 0 = Notion Markdown Page (PageHeader + Editor + Split Preview)
+    // index 1 = Database / SheetWidget (Table | Board | Gallery)
+    // index 2 = Clean Welcome / Empty Page State
+    m_workspaceStack = new QStackedWidget(rightPane);
+    rightLayout->addWidget(m_workspaceStack, 1);
+
+    // -------------------------------------------------------------------------
+    // Index 0: Notion Markdown Page + Optional Split Preview
+    // -------------------------------------------------------------------------
     m_editorPreviewSplitter = new QSplitter(Qt::Horizontal, m_workspaceStack);
     m_editorPreviewSplitter->setChildrenCollapsible(false);
 
-    auto* editorContainer = new QWidget(m_editorPreviewSplitter);
-    auto* editorLayout = new QVBoxLayout(editorContainer);
-    editorLayout->setContentsMargins(0, 0, 0, 0);
-    editorLayout->setSpacing(0);
+    m_editorCanvas = new QWidget(m_editorPreviewSplitter);
+    m_editorCanvas->setObjectName(QStringLiteral("NotionEditorCanvas"));
+    m_editorCanvas->setAttribute(Qt::WA_StyledBackground, true);
 
-    m_editor = new MarkdownEditor(editorContainer);
+    auto* canvasOuterLayout = new QVBoxLayout(m_editorCanvas);
+    canvasOuterLayout->setContentsMargins(0, 0, 0, 0);
+    canvasOuterLayout->setSpacing(0);
+
+    // Full-bleed edge-to-edge Notion page header (cover stretches edge-to-edge;
+    // inner title/properties align seamlessly with m_pageColumn below).
+    m_pageHeader = new PageHeaderWidget(m_editorCanvas);
+    connect(m_pageHeader, &PageHeaderWidget::metadataChanged, this, &MainWindow::onPageMetadataChanged);
+    connect(m_pageHeader, &PageHeaderWidget::titleReturnPressed, this, [this]() {
+        if (m_editor) {
+            m_editor->setFocus();
+        }
+    });
+
+    m_canvasRowLayout = new QHBoxLayout();
+    m_canvasRowLayout->setContentsMargins(16, 0, 16, 0);
+    m_canvasRowLayout->setSpacing(0);
+
+    m_pageColumn = new QWidget(m_editorCanvas);
+    m_pageColumn->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+    m_pageColumn->setMaximumWidth(kCenteredPageMaxWidth);
+
+    auto* pageColumnLayout = new QVBoxLayout(m_pageColumn);
+    pageColumnLayout->setContentsMargins(0, 0, 0, 0);
+    pageColumnLayout->setSpacing(0);
+
+    m_editor = new MarkdownEditor(m_pageColumn);
+    m_editor->setFrameShape(QFrame::NoFrame);
     m_editor->setReadOnly(true);
-    m_editorBasePointSize = m_editor->font().pointSizeF() > 0.0 ? m_editor->font().pointSizeF() : 11.0;
+    m_editorBasePointSize = m_editor->font().pointSizeF() > 0.0 ? m_editor->font().pointSizeF() : 11.5;
     connect(m_editor, &QPlainTextEdit::textChanged, this, &MainWindow::onEditorTextChanged);
     connect(m_editor->document(),
             &QTextDocument::modificationChanged,
@@ -163,24 +315,33 @@ void MainWindow::setupCentralWorkspace()
             &MainWindow::syncPreviewScroll);
     connect(m_editor, &MarkdownEditor::wikilinkActivated, this, &MainWindow::openOrCreateWikilink);
 
-    m_findReplaceBar = new FindReplaceBar(m_editor, editorContainer);
+    pageColumnLayout->addWidget(m_editor, 1);
 
-    editorLayout->addWidget(m_editor, 1);
-    editorLayout->addWidget(m_findReplaceBar, 0);
+    m_canvasRowLayout->addStretch(1);
+    m_canvasRowLayout->addWidget(m_pageColumn, 1000);
+    m_canvasRowLayout->addStretch(1);
+
+    m_findReplaceBar = new FindReplaceBar(m_editor, m_editorCanvas);
+
+    canvasOuterLayout->addWidget(m_pageHeader, 0);
+    canvasOuterLayout->addLayout(m_canvasRowLayout, 1);
+    canvasOuterLayout->addWidget(m_findReplaceBar, 0);
 
     m_preview = new QTextBrowser(m_editorPreviewSplitter);
     m_preview->setFrameShape(QFrame::NoFrame);
     m_preview->setOpenExternalLinks(false);
     m_preview->setOpenLinks(false);
-    // Preview starts hidden by default for zero idle CPU and focused writing.
     m_preview->hide();
     connect(m_preview, &QTextBrowser::anchorClicked, this, &MainWindow::onPreviewAnchorClicked);
 
-    m_editorPreviewSplitter->addWidget(editorContainer);
+    m_editorPreviewSplitter->addWidget(m_editorCanvas);
     m_editorPreviewSplitter->addWidget(m_preview);
     m_editorPreviewSplitter->setStretchFactor(0, 1);
     m_editorPreviewSplitter->setStretchFactor(1, 1);
 
+    // -------------------------------------------------------------------------
+    // Index 1: Database / SheetWidget (Table | Board | Gallery)
+    // -------------------------------------------------------------------------
     m_sheetWidget = new SheetWidget(m_workspaceStack);
     connect(m_sheetWidget, &SheetWidget::modifiedChanged, this, &MainWindow::onSheetModificationChanged);
     connect(m_sheetWidget, &SheetWidget::wikilinkActivated, this, &MainWindow::openOrCreateWikilink);
@@ -189,15 +350,91 @@ void MainWindow::setupCentralWorkspace()
     connect(m_sheetWidget, &SheetWidget::viewModeChanged, this, &MainWindow::onSheetViewModeChanged);
     connect(m_sheetWidget, &SheetWidget::undoAvailabilityChanged, this, &MainWindow::updateActionStates);
 
+    // -------------------------------------------------------------------------
+    // Index 2: Clean Notion-Style Offline Welcome Page
+    // -------------------------------------------------------------------------
+    m_welcomePage = new QWidget(m_workspaceStack);
+    m_welcomePage->setObjectName(QStringLiteral("NotionWelcomePage"));
+    m_welcomePage->setAttribute(Qt::WA_StyledBackground, true);
+    auto* welcomeLayout = new QVBoxLayout(m_welcomePage);
+    welcomeLayout->setContentsMargins(48, 56, 48, 48);
+    welcomeLayout->setSpacing(14);
+    welcomeLayout->addStretch(1);
+
+    auto* badgeRow = new QHBoxLayout();
+    badgeRow->addStretch(1);
+    m_welcomeBadge = new QLabel(QStringLiteral("F"), m_welcomePage);
+    m_welcomeBadge->setAlignment(Qt::AlignCenter);
+    m_welcomeBadge->setFixedSize(48, 48);
+    QFont badgeFont = m_welcomeBadge->font();
+    badgeFont.setBold(true);
+    badgeFont.setPointSizeF(20.0);
+    m_welcomeBadge->setFont(badgeFont);
+    badgeRow->addWidget(m_welcomeBadge);
+    badgeRow->addStretch(1);
+    welcomeLayout->addLayout(badgeRow);
+
+    m_welcomeTitle = new QLabel(tr("Your Private Offline Workspace"), m_welcomePage);
+    m_welcomeTitle->setAlignment(Qt::AlignCenter);
+    QFont welcomeTitleFont = m_welcomeTitle->font();
+    welcomeTitleFont.setBold(true);
+    welcomeTitleFont.setPointSizeF(22.0);
+    m_welcomeTitle->setFont(welcomeTitleFont);
+    welcomeLayout->addWidget(m_welcomeTitle);
+
+    m_welcomeSubtitle = new QLabel(
+        tr("Local Markdown pages, Kanban boards, galleries, and spreadsheets — no accounts, no cloud sync, no AI."),
+        m_welcomePage);
+    m_welcomeSubtitle->setAlignment(Qt::AlignCenter);
+    m_welcomeSubtitle->setWordWrap(true);
+    welcomeLayout->addWidget(m_welcomeSubtitle);
+
+    welcomeLayout->addSpacing(6);
+
+    auto* welcomeButtons = new QHBoxLayout();
+    welcomeButtons->setSpacing(10);
+    welcomeButtons->addStretch(1);
+
+    m_welcomeNewPageBtn = new QPushButton(tr("New Page"), m_welcomePage);
+    m_welcomeNewPageBtn->setCursor(Qt::PointingHandCursor);
+    m_welcomeNewPageBtn->setIconSize(QSize(15, 15));
+    connect(m_welcomeNewPageBtn, &QPushButton::clicked, m_sidebar, &VaultSidebar::createNewNote);
+
+    m_welcomeNewDbBtn = new QPushButton(tr("New Database"), m_welcomePage);
+    m_welcomeNewDbBtn->setCursor(Qt::PointingHandCursor);
+    m_welcomeNewDbBtn->setIconSize(QSize(15, 15));
+    connect(m_welcomeNewDbBtn, &QPushButton::clicked, this, &MainWindow::createSheetFromTemplate);
+
+    m_welcomeSearchBtn = new QPushButton(tr("Quick Search (Ctrl+K)"), m_welcomePage);
+    m_welcomeSearchBtn->setCursor(Qt::PointingHandCursor);
+    m_welcomeSearchBtn->setIconSize(QSize(15, 15));
+    connect(m_welcomeSearchBtn, &QPushButton::clicked, this, &MainWindow::openQuickSwitcher);
+
+    welcomeButtons->addWidget(m_welcomeNewPageBtn);
+    welcomeButtons->addWidget(m_welcomeNewDbBtn);
+    welcomeButtons->addWidget(m_welcomeSearchBtn);
+    welcomeButtons->addStretch(1);
+    welcomeLayout->addLayout(welcomeButtons);
+
+    m_welcomeTips = new QLabel(
+        tr("Type  /  or click the  +  gutter to insert blocks  ·  Select text for floating formatting  ·  Link pages with [[Page Name]]"),
+        m_welcomePage);
+    m_welcomeTips->setAlignment(Qt::AlignCenter);
+    m_welcomeTips->setWordWrap(true);
+    welcomeLayout->addSpacing(14);
+    welcomeLayout->addWidget(m_welcomeTips);
+    welcomeLayout->addStretch(2);
+
     m_workspaceStack->addWidget(m_editorPreviewSplitter); // index 0
     m_workspaceStack->addWidget(m_sheetWidget);           // index 1
-    m_workspaceStack->setCurrentIndex(0);
+    m_workspaceStack->addWidget(m_welcomePage);           // index 2
+    m_workspaceStack->setCurrentIndex(2);
 
     m_mainSplitter->addWidget(m_sidebar);
-    m_mainSplitter->addWidget(m_workspaceStack);
+    m_mainSplitter->addWidget(rightPane);
     m_mainSplitter->setStretchFactor(0, 0);
     m_mainSplitter->setStretchFactor(1, 1);
-    m_mainSplitter->setSizes({240, 1020});
+    m_mainSplitter->setSizes({246, 1074});
 
     setCentralWidget(m_mainSplitter);
 }
@@ -206,7 +443,6 @@ void MainWindow::setupBacklinksDock()
 {
     m_backlinksPanel = new BacklinksPanel(this);
     addDockWidget(Qt::RightDockWidgetArea, m_backlinksPanel);
-    // Hidden by default on startup; toggled via toolbar button or Ctrl+Shift+B.
     m_backlinksPanel->hide();
 
     connect(m_backlinksPanel, &BacklinksPanel::noteActivated, this, &MainWindow::openNotePath);
@@ -216,7 +452,7 @@ void MainWindow::setupBacklinksDock()
             &MainWindow::onBacklinksDockVisibilityChanged);
 }
 
-void MainWindow::setupActionsAndToolbar()
+void MainWindow::setupActionsAndMenus()
 {
     auto iconWithFallback = [this](const QString& themeName, QStyle::StandardPixmap fallback) {
         return QIcon::fromTheme(themeName, style()->standardIcon(fallback));
@@ -224,11 +460,35 @@ void MainWindow::setupActionsAndToolbar()
 
     m_openVaultAction = new QAction(
         iconWithFallback(QStringLiteral("folder-open"), QStyle::SP_DirOpenIcon),
-        tr("Open Vault"),
+        tr("Open Workspace Folder…"),
         this);
     m_openVaultAction->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_O));
-    m_openVaultAction->setStatusTip(tr("Choose a local folder as your knowledge vault"));
+    m_openVaultAction->setStatusTip(tr("Choose a local folder as your private workspace"));
     connect(m_openVaultAction, &QAction::triggered, m_sidebar, &VaultSidebar::openVaultDialog);
+
+    m_toggleSidebarAction = new QAction(tr("Toggle Sidebar"), this);
+    m_toggleSidebarAction->setCheckable(true);
+    m_toggleSidebarAction->setChecked(true);
+    m_toggleSidebarAction->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_Backslash));
+    m_toggleSidebarAction->setShortcutContext(Qt::WindowShortcut);
+    m_toggleSidebarAction->setStatusTip(tr("Show or hide the workspace sidebar (Ctrl+\\)"));
+    connect(m_toggleSidebarAction, &QAction::toggled, this, &MainWindow::onSidebarToggled);
+
+    m_fullWidthAction = new QAction(tr("Full Width Page"), this);
+    m_fullWidthAction->setCheckable(true);
+    m_fullWidthAction->setChecked(false);
+    m_fullWidthAction->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_W));
+    m_fullWidthAction->setShortcutContext(Qt::WindowShortcut);
+    m_fullWidthAction->setStatusTip(tr("Toggle between centered reading width and full-width page (Ctrl+Shift+W)"));
+    connect(m_fullWidthAction, &QAction::toggled, this, &MainWindow::onFullWidthToggled);
+
+    m_showMenuBarAction = new QAction(tr("Show Menu Bar"), this);
+    m_showMenuBarAction->setCheckable(true);
+    m_showMenuBarAction->setChecked(false);
+    m_showMenuBarAction->setShortcut(QKeySequence(Qt::CTRL | Qt::ALT | Qt::Key_M));
+    m_showMenuBarAction->setShortcutContext(Qt::WindowShortcut);
+    m_showMenuBarAction->setStatusTip(tr("Show or hide the classic desktop menu bar (Ctrl+Alt+M)"));
+    connect(m_showMenuBarAction, &QAction::toggled, this, &MainWindow::onShowMenuBarToggled);
 
     m_navBackAction = new QAction(
         iconWithFallback(QStringLiteral("go-previous"), QStyle::SP_ArrowBack),
@@ -236,7 +496,7 @@ void MainWindow::setupActionsAndToolbar()
         this);
     m_navBackAction->setShortcut(QKeySequence(Qt::ALT | Qt::Key_Left));
     m_navBackAction->setShortcutContext(Qt::WindowShortcut);
-    m_navBackAction->setStatusTip(tr("Navigate back to the previously visited document (Alt+Left)"));
+    m_navBackAction->setStatusTip(tr("Navigate back to the previously visited page (Alt+Left)"));
     connect(m_navBackAction, &QAction::triggered, this, &MainWindow::navigateBack);
 
     m_navForwardAction = new QAction(
@@ -245,40 +505,40 @@ void MainWindow::setupActionsAndToolbar()
         this);
     m_navForwardAction->setShortcut(QKeySequence(Qt::ALT | Qt::Key_Right));
     m_navForwardAction->setShortcutContext(Qt::WindowShortcut);
-    m_navForwardAction->setStatusTip(tr("Navigate forward in document history (Alt+Right)"));
+    m_navForwardAction->setStatusTip(tr("Navigate forward in page history (Alt+Right)"));
     connect(m_navForwardAction, &QAction::triggered, this, &MainWindow::navigateForward);
 
     m_newNoteAction = new QAction(
         iconWithFallback(QStringLiteral("document-new"), QStyle::SP_FileIcon),
-        tr("New Note"),
+        tr("New Page"),
         this);
     m_newNoteAction->setShortcut(QKeySequence::New);
-    m_newNoteAction->setStatusTip(tr("Create a new Markdown note in the selected folder"));
+    m_newNoteAction->setStatusTip(tr("Create a new Markdown page in the selected folder"));
     connect(m_newNoteAction, &QAction::triggered, m_sidebar, &VaultSidebar::createNewNote);
 
     m_newFromTemplateAction = new QAction(
         iconWithFallback(QStringLiteral("document-new-from-template"), QStyle::SP_FileDialogDetailedView),
-        tr("New from Template"),
+        tr("New Page from Template…"),
         this);
     m_newFromTemplateAction->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_N));
-    m_newFromTemplateAction->setStatusTip(tr("Create a new note from a template in _templates/ (Ctrl+Shift+N)"));
+    m_newFromTemplateAction->setStatusTip(tr("Create a new page from a template in _templates/ (Ctrl+Shift+N)"));
     connect(m_newFromTemplateAction, &QAction::triggered, this, &MainWindow::createNoteFromTemplate);
 
     m_newSheetFromTemplateAction = new QAction(
         iconWithFallback(QStringLiteral("x-office-spreadsheet"), QStyle::SP_FileDialogDetailedView),
-        tr("New Sheet"),
+        tr("New Database (Sheet)…"),
         this);
     m_newSheetFromTemplateAction->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_T));
     m_newSheetFromTemplateAction->setStatusTip(
-        tr("Create a new .xlsx or .csv sheet from a template in _templates/ (Ctrl+Shift+T)"));
+        tr("Create a new .xlsx or .csv database from a template (Ctrl+Shift+T)"));
     connect(m_newSheetFromTemplateAction, &QAction::triggered, this, &MainWindow::createSheetFromTemplate);
 
     m_newFolderAction = new QAction(
         iconWithFallback(QStringLiteral("folder-new"), QStyle::SP_FileDialogNewFolder),
-        tr("New Folder"),
+        tr("New Folder…"),
         this);
     m_newFolderAction->setShortcut(QKeySequence(Qt::CTRL | Qt::ALT | Qt::Key_N));
-    m_newFolderAction->setStatusTip(tr("Create a new subfolder inside the vault"));
+    m_newFolderAction->setStatusTip(tr("Create a new subfolder inside the workspace"));
     connect(m_newFolderAction, &QAction::triggered, m_sidebar, &VaultSidebar::createNewFolder);
 
     m_saveAction = new QAction(
@@ -286,8 +546,24 @@ void MainWindow::setupActionsAndToolbar()
         tr("Save"),
         this);
     m_saveAction->setShortcut(QKeySequence::Save);
-    m_saveAction->setStatusTip(tr("Save the active note or spreadsheet to disk (Ctrl+S)"));
+    m_saveAction->setStatusTip(tr("Save the active page or database to disk (Ctrl+S)"));
     connect(m_saveAction, &QAction::triggered, this, &MainWindow::saveCurrentFile);
+
+    m_duplicatePageAction = new QAction(tr("Duplicate Page"), this);
+    m_duplicatePageAction->setStatusTip(tr("Create a copy of the currently open page or database"));
+    connect(m_duplicatePageAction, &QAction::triggered, this, &MainWindow::duplicateCurrentPage);
+
+    m_moveToTrashAction = new QAction(tr("Move to Trash"), this);
+    m_moveToTrashAction->setStatusTip(tr("Move the currently open page or database to local Trash (_trash/)"));
+    connect(m_moveToTrashAction, &QAction::triggered, this, &MainWindow::moveCurrentPageToTrash);
+
+    m_exportHtmlAction = new QAction(tr("Export Page to HTML…"), this);
+    m_exportHtmlAction->setStatusTip(tr("Export the current Markdown page as a standalone offline HTML file"));
+    connect(m_exportHtmlAction, &QAction::triggered, this, &MainWindow::exportCurrentPageToHtml);
+
+    m_openTrashAction = new QAction(tr("Open Trash…"), this);
+    m_openTrashAction->setStatusTip(tr("View, restore, or empty deleted local pages"));
+    connect(m_openTrashAction, &QAction::triggered, this, &MainWindow::openTrashDialog);
 
     m_undoAction = new QAction(
         iconWithFallback(QStringLiteral("edit-undo"), QStyle::SP_ArrowBack),
@@ -295,7 +571,7 @@ void MainWindow::setupActionsAndToolbar()
         this);
     m_undoAction->setShortcut(QKeySequence::Undo);
     m_undoAction->setShortcutContext(Qt::WindowShortcut);
-    m_undoAction->setStatusTip(tr("Undo the last edit in the active note or sheet (Ctrl+Z)"));
+    m_undoAction->setStatusTip(tr("Undo the last edit in the active page or database (Ctrl+Z)"));
     connect(m_undoAction, &QAction::triggered, this, &MainWindow::triggerUndo);
 
     m_redoAction = new QAction(
@@ -316,7 +592,7 @@ void MainWindow::setupActionsAndToolbar()
         this);
     m_findAction->setShortcut(QKeySequence::Find);
     m_findAction->setShortcutContext(Qt::WindowShortcut);
-    m_findAction->setStatusTip(tr("Find text inside the active Markdown note (Ctrl+F)"));
+    m_findAction->setStatusTip(tr("Find text inside the active page (Ctrl+F)"));
     connect(m_findAction, &QAction::triggered, this, &MainWindow::openFindBar);
 
     m_replaceAction = new QAction(
@@ -325,43 +601,38 @@ void MainWindow::setupActionsAndToolbar()
         this);
     m_replaceAction->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_H));
     m_replaceAction->setShortcutContext(Qt::WindowShortcut);
-    m_replaceAction->setStatusTip(tr("Find and replace text inside the active Markdown note (Ctrl+H)"));
+    m_replaceAction->setStatusTip(tr("Find and replace text inside the active page (Ctrl+H)"));
     connect(m_replaceAction, &QAction::triggered, this, &MainWindow::openReplaceBar);
 
     m_quickSwitcherAction = new QAction(
         iconWithFallback(QStringLiteral("system-search"), QStyle::SP_FileDialogContentsView),
-        tr("Search"),
+        tr("Quick Search"),
         this);
     m_quickSwitcherAction->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_K));
     m_quickSwitcherAction->setShortcutContext(Qt::WindowShortcut);
     m_quickSwitcherAction->setStatusTip(tr("Quick Switcher & full-text search (Ctrl+K)"));
     connect(m_quickSwitcherAction, &QAction::triggered, this, &MainWindow::openQuickSwitcher);
 
-    m_previewAction = new QAction(
-        iconWithFallback(QStringLiteral("view-split-left-right"), QStyle::SP_FileDialogListView),
-        tr("Preview"),
-        this);
+    m_previewAction = new QAction(tr("Preview"), this);
     m_previewAction->setCheckable(true);
     m_previewAction->setChecked(false);
     m_previewAction->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_P));
     m_previewAction->setStatusTip(tr("Toggle side-by-side Markdown preview (Ctrl+Shift+P)"));
     connect(m_previewAction, &QAction::toggled, this, &MainWindow::onPreviewToggled);
 
-    m_toggleBoardAction = new QAction(
-        iconWithFallback(QStringLiteral("view-grid"), QStyle::SP_FileDialogDetailedView),
-        tr("Kanban Board View"),
-        this);
+    m_toggleBoardAction = new QAction(tr("Cycle Database View (Table / Board / Gallery)"), this);
     m_toggleBoardAction->setCheckable(true);
     m_toggleBoardAction->setChecked(false);
     m_toggleBoardAction->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_K));
     m_toggleBoardAction->setShortcutContext(Qt::WindowShortcut);
-    m_toggleBoardAction->setStatusTip(tr("Toggle Table / Kanban Board view for the active sheet (Ctrl+Shift+K)"));
-    connect(m_toggleBoardAction, &QAction::toggled, this, &MainWindow::onBoardViewToggled);
+    m_toggleBoardAction->setStatusTip(tr("Switch between Table, Board, and Gallery views (Ctrl+Shift+K)"));
+    connect(m_toggleBoardAction, &QAction::triggered, this, [this]() {
+        if (m_activeKind == ActiveDocumentKind::Sheet) {
+            m_sheetWidget->toggleViewMode();
+        }
+    });
 
-    m_backlinksAction = new QAction(
-        iconWithFallback(QStringLiteral("insert-link"), QStyle::SP_ArrowBack),
-        tr("Backlinks"),
-        this);
+    m_backlinksAction = new QAction(tr("Backlinks"), this);
     m_backlinksAction->setCheckable(true);
     m_backlinksAction->setChecked(false);
     m_backlinksAction->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_B));
@@ -374,48 +645,50 @@ void MainWindow::setupActionsAndToolbar()
         QKeySequence(Qt::CTRL | Qt::Key_Plus),
     });
     m_zoomInAction->setShortcutContext(Qt::WindowShortcut);
-    m_zoomInAction->setStatusTip(tr("Increase Markdown editor font size (Ctrl+=)"));
+    m_zoomInAction->setStatusTip(tr("Increase editor font size (Ctrl+=)"));
     connect(m_zoomInAction, &QAction::triggered, this, &MainWindow::zoomInEditor);
 
     m_zoomOutAction = new QAction(tr("Zoom &Out"), this);
     m_zoomOutAction->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_Minus));
     m_zoomOutAction->setShortcutContext(Qt::WindowShortcut);
-    m_zoomOutAction->setStatusTip(tr("Decrease Markdown editor font size (Ctrl+-)"));
+    m_zoomOutAction->setStatusTip(tr("Decrease editor font size (Ctrl+-)"));
     connect(m_zoomOutAction, &QAction::triggered, this, &MainWindow::zoomOutEditor);
 
     m_zoomResetAction = new QAction(tr("&Reset Zoom"), this);
     m_zoomResetAction->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_0));
     m_zoomResetAction->setShortcutContext(Qt::WindowShortcut);
-    m_zoomResetAction->setStatusTip(tr("Reset Markdown editor font size to default (Ctrl+0)"));
+    m_zoomResetAction->setStatusTip(tr("Reset editor font size to default (Ctrl+0)"));
     connect(m_zoomResetAction, &QAction::triggered, this, &MainWindow::resetEditorZoom);
 
-    auto* toolbar = addToolBar(tr("Vault Toolbar"));
-    toolbar->setObjectName(QStringLiteral("MainToolBar"));
-    toolbar->setMovable(false);
-    toolbar->setFloatable(false);
-    toolbar->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    // Wire Notion top bar buttons to actions
+    connect(m_sidebarToggleBtn, &QToolButton::toggled, m_toggleSidebarAction, &QAction::setChecked);
+    connect(m_toggleSidebarAction, &QAction::toggled, m_sidebarToggleBtn, &QToolButton::setChecked);
+    connect(m_navBackBtn, &QToolButton::clicked, m_navBackAction, &QAction::trigger);
+    connect(m_navForwardBtn, &QToolButton::clicked, m_navForwardAction, &QAction::trigger);
 
-    toolbar->addAction(m_navBackAction);
-    toolbar->addAction(m_navForwardAction);
-    toolbar->addSeparator();
-    toolbar->addAction(m_openVaultAction);
-    toolbar->addSeparator();
-    toolbar->addAction(m_newNoteAction);
-    toolbar->addAction(m_newFromTemplateAction);
-    toolbar->addAction(m_newSheetFromTemplateAction);
-    toolbar->addAction(m_newFolderAction);
-    toolbar->addSeparator();
-    toolbar->addAction(m_saveAction);
-    toolbar->addSeparator();
-    toolbar->addAction(m_quickSwitcherAction);
+    m_previewBtn->setDefaultAction(m_previewAction);
+    m_backlinksBtn->setDefaultAction(m_backlinksAction);
 
-    auto* spacer = new QWidget(toolbar);
-    spacer->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
-    toolbar->addWidget(spacer);
+    // Notion ••• page options menu
+    m_pageOptionsMenu = new QMenu(this);
+    m_pageOptionsMenu->addAction(m_fullWidthAction);
+    m_pageOptionsMenu->addAction(m_showMenuBarAction);
+    m_pageOptionsMenu->addSeparator();
+    m_pageOptionsMenu->addAction(m_saveAction);
+    m_pageOptionsMenu->addAction(m_exportHtmlAction);
+    m_pageOptionsMenu->addAction(m_duplicatePageAction);
+    m_pageOptionsMenu->addAction(m_moveToTrashAction);
+    m_pageOptionsMenu->addSeparator();
+    m_pageOptionsMenu->addAction(m_zoomInAction);
+    m_pageOptionsMenu->addAction(m_zoomOutAction);
+    m_pageOptionsMenu->addAction(m_zoomResetAction);
+    m_pageOptionsMenu->addSeparator();
+    m_pageOptionsMenu->addAction(m_openTrashAction);
+    m_pageOptionsMenu->addAction(m_openVaultAction);
+    m_pageMenuBtn->setMenu(m_pageOptionsMenu);
 
-    toolbar->addAction(m_previewAction);
-    toolbar->addAction(m_backlinksAction);
-
+    // Classic desktop menu bar (hidden by default for clean Notion chrome,
+    // toggleable anytime via ••• -> Show Menu Bar or Ctrl+Alt+M).
     QMenu* fileMenu = menuBar()->addMenu(tr("&File"));
     fileMenu->addAction(m_openVaultAction);
     fileMenu->addSeparator();
@@ -425,9 +698,15 @@ void MainWindow::setupActionsAndToolbar()
     fileMenu->addAction(m_newFolderAction);
     fileMenu->addSeparator();
     fileMenu->addAction(m_saveAction);
+    fileMenu->addAction(m_exportHtmlAction);
+    fileMenu->addSeparator();
+    fileMenu->addAction(m_duplicatePageAction);
+    fileMenu->addAction(m_moveToTrashAction);
+    fileMenu->addAction(m_openTrashAction);
     fileMenu->addSeparator();
     QAction* quitAction = fileMenu->addAction(tr("&Quit"), this, &QWidget::close);
     quitAction->setShortcut(QKeySequence::Quit);
+    quitAction->setShortcutContext(Qt::WindowShortcut);
 
     QMenu* editMenu = menuBar()->addMenu(tr("&Edit"));
     editMenu->addAction(m_undoAction);
@@ -440,6 +719,10 @@ void MainWindow::setupActionsAndToolbar()
     searchMenu->addAction(m_quickSwitcherAction);
 
     QMenu* viewMenu = menuBar()->addMenu(tr("&View"));
+    viewMenu->addAction(m_toggleSidebarAction);
+    viewMenu->addAction(m_fullWidthAction);
+    viewMenu->addAction(m_showMenuBarAction);
+    viewMenu->addSeparator();
     viewMenu->addAction(m_navBackAction);
     viewMenu->addAction(m_navForwardAction);
     viewMenu->addSeparator();
@@ -450,12 +733,48 @@ void MainWindow::setupActionsAndToolbar()
     viewMenu->addAction(m_zoomInAction);
     viewMenu->addAction(m_zoomOutAction);
     viewMenu->addAction(m_zoomResetAction);
+
+    // Register every shortcut-bearing action directly on MainWindow so ALL
+    // keyboard shortcuts continue working cleanly when menuBar() is hidden.
+    const QList<QAction*> globalShortcutActions = {
+        m_openVaultAction,
+        m_toggleSidebarAction,
+        m_fullWidthAction,
+        m_showMenuBarAction,
+        m_navBackAction,
+        m_navForwardAction,
+        m_newNoteAction,
+        m_newFromTemplateAction,
+        m_newSheetFromTemplateAction,
+        m_newFolderAction,
+        m_saveAction,
+        m_undoAction,
+        m_redoAction,
+        m_findAction,
+        m_replaceAction,
+        m_quickSwitcherAction,
+        m_previewAction,
+        m_toggleBoardAction,
+        m_backlinksAction,
+        m_zoomInAction,
+        m_zoomOutAction,
+        m_zoomResetAction,
+        quitAction,
+    };
+    for (QAction* act : globalShortcutActions) {
+        if (act) {
+            act->setShortcutContext(Qt::WindowShortcut);
+            addAction(act);
+        }
+    }
+
+    menuBar()->setVisible(false);
 }
 
 void MainWindow::setupStatusBar()
 {
-    m_pathStatusLabel = new QLabel(tr("No document open"), this);
-    m_cursorStatusLabel = new QLabel(QStringLiteral("Ln 1, Col 1"), this);
+    m_pathStatusLabel = new QLabel(tr("No page open"), this);
+    m_cursorStatusLabel = new QLabel(QStringLiteral("Offline · Local Files"), this);
 
     statusBar()->addWidget(m_pathStatusLabel, 1);
     statusBar()->addPermanentWidget(m_cursorStatusLabel);
@@ -525,15 +844,16 @@ void MainWindow::openNotePath(const QString& filePath)
         m_isLoadingFile = false;
 
         if (!loaded) {
-            QMessageBox::critical(this, tr("Could Not Open Sheet"), err);
+            QMessageBox::critical(this, tr("Could Not Open Database"), err);
             return;
         }
 
-        // Clear any discarded dirty flag on the inactive Markdown document.
         if (m_editor->document()->isModified()) {
             const QSignalBlocker docBlocker(m_editor->document());
             m_editor->document()->setModified(false);
         }
+        m_metadataDirty = false;
+        m_pageHeader->clear();
 
         m_currentFilePath = canonicalPath;
         m_activeKind = ActiveDocumentKind::Sheet;
@@ -556,6 +876,8 @@ void MainWindow::openNotePath(const QString& filePath)
         QSettings().setValue(QString::fromLatin1(kSettingsLastActiveFileKey), m_currentFilePath);
 
         m_cursorStatusLabel->setText(m_sheetWidget->activeCellSummary());
+        updateBreadcrumbs();
+        updateFavoriteButtonState();
         updateActionStates();
         updateWindowTitle();
         refreshBacklinksIfVisible();
@@ -567,13 +889,17 @@ void MainWindow::openNotePath(const QString& filePath)
     if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
         QMessageBox::critical(
             this,
-            tr("Could Not Open Note"),
+            tr("Could Not Open Page"),
             tr("Failed to read \"%1\": %2").arg(canonicalPath, file.errorString()));
         return;
     }
 
-    const QString content = QString::fromUtf8(file.readAll());
+    const QString rawContent = QString::fromUtf8(file.readAll());
     file.close();
+
+    PageMetadata meta;
+    QString body;
+    PageMetadataIO::parseDocument(rawContent, meta, body);
 
     m_isLoadingFile = true;
     m_previewDebounceTimer->stop();
@@ -582,12 +908,15 @@ void MainWindow::openNotePath(const QString& filePath)
     if (m_activeKind == ActiveDocumentKind::Sheet) {
         m_sheetWidget->clear();
     }
+
+    m_pageHeader->setMetadata(meta, info.completeBaseName());
     {
         const QSignalBlocker blocker(m_editor);
         m_editor->setReadOnly(false);
-        m_editor->setPlainText(content);
+        m_editor->setPlainText(body);
         m_editor->document()->setModified(false);
     }
+    m_metadataDirty = false;
     m_editorCanUndo = false;
     m_editorCanRedo = false;
     m_isLoadingFile = false;
@@ -612,14 +941,15 @@ void MainWindow::openNotePath(const QString& filePath)
     recordNavigation(m_currentFilePath);
     QSettings().setValue(QString::fromLatin1(kSettingsLastActiveFileKey), m_currentFilePath);
 
-    m_cachedWordCount = countWords(content);
-    m_cachedCharCount = static_cast<int>(content.size());
+    m_cachedWordCount = countWords(body);
+    m_cachedCharCount = static_cast<int>(body.size());
 
+    updateBreadcrumbs();
+    updateFavoriteButtonState();
     updateActionStates();
     updateWindowTitle();
     updateMarkdownStatusLabel();
 
-    // Only parse Markdown if the preview pane is currently enabled.
     if (m_previewAction->isChecked()) {
         renderPreviewNow();
     }
@@ -643,6 +973,7 @@ void MainWindow::changeEvent(QEvent* event)
 {
     QMainWindow::changeEvent(event);
     if (event->type() == QEvent::PaletteChange || event->type() == QEvent::ApplicationPaletteChange) {
+        applyNotionChromeStyles();
         if (m_activeKind == ActiveDocumentKind::Markdown && m_preview && m_preview->isVisible()) {
             renderPreviewNow();
         }
@@ -660,6 +991,7 @@ void MainWindow::onVaultChanged(const QString& vaultPath)
         }
     }
 
+    updateBreadcrumbs();
     updateActionStates();
     refreshBacklinksIfVisible();
 }
@@ -674,6 +1006,46 @@ void MainWindow::onNoteCreatedInSidebar(const QString& filePath)
     m_vaultIndex->indexSingleFile(filePath);
 }
 
+void MainWindow::onFileRenamedInSidebar(const QString& oldPath, const QString& newPath)
+{
+    m_vaultIndex->removeSingleFile(oldPath);
+    m_vaultIndex->indexSingleFile(newPath);
+    m_vaultIndex->scheduleIncrementalRescan();
+
+    if (!m_currentFilePath.isEmpty()) {
+        if (m_currentFilePath == oldPath) {
+            m_currentFilePath = newPath;
+        } else if (m_currentFilePath.startsWith(oldPath + QLatin1Char('/'))) {
+            m_currentFilePath = newPath + m_currentFilePath.mid(oldPath.size());
+        }
+        QSettings().setValue(QString::fromLatin1(kSettingsLastActiveFileKey), m_currentFilePath);
+        if (m_sidebar->hasOpenVault()) {
+            m_pathStatusLabel->setText(QDir(m_sidebar->vaultPath()).relativeFilePath(m_currentFilePath));
+        }
+        updateBreadcrumbs();
+        updateWindowTitle();
+        refreshBacklinksIfVisible();
+    }
+}
+
+void MainWindow::onFileMovedToTrashInSidebar(const QString& oldPath)
+{
+    m_vaultIndex->removeSingleFile(oldPath);
+    if (m_currentFilePath == oldPath) {
+        clearActiveDocument();
+    }
+    statusBar()->showMessage(tr("Moved \"%1\" to Trash").arg(QFileInfo(oldPath).fileName()), 3000);
+}
+
+void MainWindow::onFavoriteToggledOnDisk(const QString& filePath, bool isFavorite)
+{
+    if (filePath == m_currentFilePath && m_activeKind == ActiveDocumentKind::Markdown) {
+        const QSignalBlocker blocker(m_pageHeader);
+        m_pageHeader->setFavorite(isFavorite);
+        updateFavoriteButtonState();
+    }
+}
+
 void MainWindow::onEditorTextChanged()
 {
     if (m_isLoadingFile || m_activeKind != ActiveDocumentKind::Markdown) {
@@ -682,12 +1054,28 @@ void MainWindow::onEditorTextChanged()
 
     m_wordCountTimer->start();
 
-    // Zero idle overhead: do not schedule or parse Markdown while preview is hidden.
     if (!m_preview->isVisible()) {
         return;
     }
 
     m_previewDebounceTimer->start();
+}
+
+void MainWindow::onPageMetadataChanged()
+{
+    if (m_isLoadingFile || m_activeKind != ActiveDocumentKind::Markdown) {
+        return;
+    }
+
+    m_metadataDirty = true;
+    updateBreadcrumbs();
+    updateFavoriteButtonState();
+    updateActionStates();
+    updateWindowTitle();
+
+    if (m_preview && m_preview->isVisible()) {
+        m_previewDebounceTimer->start();
+    }
 }
 
 void MainWindow::onDocumentModificationChanged(bool modified)
@@ -798,12 +1186,216 @@ void MainWindow::onBoardViewToggled(bool boardActive)
     m_sheetWidget->setBoardViewActive(boardActive);
 }
 
+void MainWindow::onSidebarToggled(bool visible)
+{
+    if (m_sidebar) {
+        m_sidebar->setVisible(visible);
+    }
+}
+
+void MainWindow::onFullWidthToggled(bool fullWidth)
+{
+    applyPageWidthMode(fullWidth);
+    QSettings().setValue(QString::fromLatin1(kSettingsFullWidthKey), fullWidth);
+}
+
+void MainWindow::onShowMenuBarToggled(bool visible)
+{
+    m_showMenuBar = visible;
+    menuBar()->setVisible(visible);
+    QSettings().setValue(QString::fromLatin1(kSettingsShowMenuBarKey), visible);
+}
+
+void MainWindow::onFavoriteButtonClicked()
+{
+    if (m_activeKind != ActiveDocumentKind::Markdown || m_currentFilePath.isEmpty()) {
+        return;
+    }
+
+    const bool nextFav = !m_pageHeader->isFavorite();
+    const bool hadUnsavedChanges = isActiveDocumentModified();
+
+    m_pageHeader->setFavorite(nextFav);
+    updateFavoriteButtonState();
+
+    // If the page had no other unsaved edits, save immediately so Favorites updates in real time.
+    if (!hadUnsavedChanges) {
+        saveCurrentFile();
+    } else {
+        m_metadataDirty = true;
+        updateActionStates();
+        updateWindowTitle();
+    }
+}
+
+void MainWindow::duplicateCurrentPage()
+{
+    if (m_currentFilePath.isEmpty()) {
+        return;
+    }
+    if (!maybeSave()) {
+        return;
+    }
+
+    const QFileInfo info(m_currentFilePath);
+    const QDir dir = info.absoluteDir();
+    const QString base = info.completeBaseName();
+    const QString ext = info.suffix();
+
+    QString destPath;
+    for (int i = 1; i < 1000; ++i) {
+        const QString suffix = (i == 1)
+            ? QStringLiteral(" (Copy)")
+            : QStringLiteral(" (Copy %1)").arg(i);
+        const QString candidate = ext.isEmpty()
+            ? dir.filePath(base + suffix)
+            : dir.filePath(base + suffix + QLatin1Char('.') + ext);
+        if (!QFileInfo::exists(candidate)) {
+            destPath = candidate;
+            break;
+        }
+    }
+
+    if (destPath.isEmpty() || !QFile::copy(m_currentFilePath, destPath)) {
+        QMessageBox::critical(
+            this,
+            tr("Duplicate Failed"),
+            tr("Could not duplicate \"%1\".").arg(info.fileName()));
+        return;
+    }
+
+    const QString canonicalCopy = QFileInfo(destPath).canonicalFilePath();
+    m_vaultIndex->indexSingleFile(canonicalCopy);
+    m_sidebar->refreshFavorites();
+    m_sidebar->selectFile(canonicalCopy);
+    openNotePath(canonicalCopy);
+}
+
+void MainWindow::moveCurrentPageToTrash()
+{
+    if (m_currentFilePath.isEmpty() || !m_sidebar->hasOpenVault()) {
+        return;
+    }
+
+    const QFileInfo info(m_currentFilePath);
+    const QMessageBox::StandardButton choice = QMessageBox::question(
+        this,
+        tr("Move to Trash"),
+        tr("Move \"%1\" to local Trash? You can restore it anytime from Trash.").arg(info.fileName()),
+        QMessageBox::Yes | QMessageBox::Cancel,
+        QMessageBox::Yes);
+
+    if (choice != QMessageBox::Yes) {
+        return;
+    }
+
+    const QString oldPath = m_currentFilePath;
+    QString err;
+    if (!TrashDialog::moveFileToTrash(m_sidebar->vaultPath(), oldPath, nullptr, &err)) {
+        QMessageBox::critical(this, tr("Move to Trash Failed"), err);
+        return;
+    }
+
+    m_vaultIndex->removeSingleFile(oldPath);
+    clearActiveDocument();
+    m_sidebar->refreshFavorites();
+    m_sidebar->refreshTrashCount();
+    statusBar()->showMessage(tr("Moved \"%1\" to Trash").arg(info.fileName()), 3000);
+}
+
+void MainWindow::exportCurrentPageToHtml()
+{
+    if (m_activeKind != ActiveDocumentKind::Markdown || m_currentFilePath.isEmpty()) {
+        return;
+    }
+
+    const QFileInfo info(m_currentFilePath);
+    const QString suggested = info.absoluteDir().filePath(info.completeBaseName() + QStringLiteral(".html"));
+    const QString outPath = QFileDialog::getSaveFileName(
+        this,
+        tr("Export Page to Offline HTML"),
+        suggested,
+        tr("HTML Files (*.html *.htm)"));
+
+    if (outPath.isEmpty()) {
+        return;
+    }
+
+    const QString html = m_renderer.renderHtml(buildPreviewMarkdown(), palette());
+    QSaveFile out(outPath);
+    if (!out.open(QIODevice::WriteOnly | QIODevice::Text)) {
+        QMessageBox::critical(
+            this,
+            tr("Export Failed"),
+            tr("Could not open \"%1\" for writing: %2").arg(outPath, out.errorString()));
+        return;
+    }
+
+    const QByteArray utf8 = html.toUtf8();
+    if (out.write(utf8) != utf8.size() || !out.commit()) {
+        QMessageBox::critical(
+            this,
+            tr("Export Failed"),
+            tr("Failed to write \"%1\": %2").arg(outPath, out.errorString()));
+        return;
+    }
+
+    statusBar()->showMessage(tr("Exported HTML to %1").arg(QFileInfo(outPath).fileName()), 3500);
+}
+
+void MainWindow::openTrashDialog()
+{
+    if (!m_sidebar->hasOpenVault()) {
+        QMessageBox::information(
+            this,
+            tr("No Workspace Open"),
+            tr("Open a local workspace folder first to view its Trash."));
+        return;
+    }
+
+    TrashDialog dialog(m_sidebar->vaultPath(), this);
+    connect(&dialog, &TrashDialog::trashChanged, m_sidebar, &VaultSidebar::refreshTrashCount);
+    connect(&dialog, &TrashDialog::fileRestored, this, [this](const QString& restoredPath) {
+        m_vaultIndex->indexSingleFile(restoredPath);
+        m_sidebar->refreshFavorites();
+        m_sidebar->refreshTrashCount();
+        statusBar()->showMessage(
+            tr("Restored \"%1\"").arg(QFileInfo(restoredPath).fileName()), 3500);
+    });
+    dialog.exec();
+    m_sidebar->refreshTrashCount();
+}
+
+QString MainWindow::buildPreviewMarkdown() const
+{
+    const PageMetadata meta = m_pageHeader ? m_pageHeader->metadata() : PageMetadata{};
+    const QString body = m_editor ? m_editor->toPlainText() : QString{};
+
+    QString headerBlock;
+    const QString title = m_pageHeader ? m_pageHeader->displayTitle() : QString{};
+    if (!title.isEmpty() && !body.trimmed().startsWith(QStringLiteral("# "))) {
+        const QString iconPrefix = meta.icon.isEmpty() ? QString{} : (meta.icon + QLatin1Char(' '));
+        headerBlock.append(QStringLiteral("# %1%2\n\n").arg(iconPrefix, title));
+    }
+
+    if (!meta.tags.isEmpty()) {
+        QStringList formattedTags;
+        formattedTags.reserve(meta.tags.size());
+        for (const QString& tag : meta.tags) {
+            formattedTags.append(QStringLiteral("`#%1`").arg(tag));
+        }
+        headerBlock.append(formattedTags.join(QLatin1Char(' ')) + QStringLiteral("\n\n"));
+    }
+
+    return headerBlock + body;
+}
+
 void MainWindow::renderPreviewNow()
 {
     if (m_activeKind != ActiveDocumentKind::Markdown) {
         return;
     }
-    const QString html = m_renderer.renderHtml(m_editor->toPlainText(), m_preview->palette());
+    const QString html = m_renderer.renderHtml(buildPreviewMarkdown(), m_preview->palette());
     m_preview->setHtml(html);
     syncPreviewScroll();
 }
@@ -826,7 +1418,7 @@ void MainWindow::updateMarkdownStatusLabel()
     const int col = cursor.positionInBlock() + 1;
 
     if (m_activeKind != ActiveDocumentKind::Markdown) {
-        m_cursorStatusLabel->setText(QStringLiteral("Ln %1, Col %2").arg(line).arg(col));
+        m_cursorStatusLabel->setText(QStringLiteral("Offline · Local Files"));
         return;
     }
 
@@ -864,7 +1456,6 @@ void MainWindow::syncPreviewScroll()
 
 void MainWindow::onPreviewAnchorClicked(const QUrl& url)
 {
-    // Handle [[wikilink]] vault://note/<encoded-target> clicks (notes and sheets).
     if (url.scheme() == QStringLiteral("vault") && url.host() == QStringLiteral("note")) {
         QString target = url.path(QUrl::FullyDecoded);
         if (target.startsWith(QLatin1Char('/'))) {
@@ -874,13 +1465,11 @@ void MainWindow::onPreviewAnchorClicked(const QUrl& url)
         return;
     }
 
-    // Handle in-document anchor links (#section).
     if (url.isRelative() && url.path().isEmpty() && !url.fragment().isEmpty()) {
         m_preview->scrollToAnchor(url.fragment());
         return;
     }
 
-    // Resolve local relative links (.md, .csv, .xlsx) within the current note's directory / vault.
     if (url.isRelative() && !url.path().isEmpty() && !m_currentFilePath.isEmpty()) {
         const QDir noteDir(QFileInfo(m_currentFilePath).absolutePath());
         QString candidatePath = noteDir.filePath(url.path());
@@ -904,8 +1493,7 @@ void MainWindow::onPreviewAnchorClicked(const QUrl& url)
         }
     }
 
-    // External URLs are intercepted without launching an external browser or network call.
-    statusBar()->showMessage(tr("External link intercepted: %1").arg(url.toString()), 4000);
+    statusBar()->showMessage(tr("External link intercepted (offline mode): %1").arg(url.toString()), 4000);
 }
 
 void MainWindow::openOrCreateWikilink(const QString& rawTarget)
@@ -941,8 +1529,8 @@ void MainWindow::openOrCreateWikilink(const QString& rawTarget)
     if (SheetIO::isSheetFile(target)) {
         const QMessageBox::StandardButton choice = QMessageBox::question(
             this,
-            tr("Create Linked Sheet"),
-            tr("Spreadsheet \"%1\" does not exist in this vault.\nCreate \"%1\" in the vault root and open it?")
+            tr("Create Linked Database"),
+            tr("Database \"%1\" does not exist in this workspace.\nCreate \"%1\" in the workspace root and open it?")
                 .arg(target),
             QMessageBox::Yes | QMessageBox::No,
             QMessageBox::Yes);
@@ -955,8 +1543,8 @@ void MainWindow::openOrCreateWikilink(const QString& rawTarget)
 
     const QMessageBox::StandardButton choice = QMessageBox::question(
         this,
-        tr("Create Linked Note"),
-        tr("Note \"%1\" does not exist in this vault.\nCreate \"%1.md\" in the vault root and open it?")
+        tr("Create Linked Page"),
+        tr("Page \"%1\" does not exist in this workspace.\nCreate \"%1.md\" in the workspace root and open it?")
             .arg(target),
         QMessageBox::Yes | QMessageBox::No,
         QMessageBox::Yes);
@@ -971,8 +1559,8 @@ void MainWindow::openQuickSwitcher()
     if (!m_sidebar->hasOpenVault()) {
         QMessageBox::information(
             this,
-            tr("No Vault Open"),
-            tr("Open a local vault folder before searching notes and sheets."));
+            tr("No Workspace Open"),
+            tr("Open a local workspace folder before searching pages and databases."));
         return;
     }
 
@@ -1015,8 +1603,6 @@ void MainWindow::openReplaceBar()
 
 void MainWindow::triggerUndo()
 {
-    // If typing inside any inline input (Find/Replace, Formula Bar, Filter, or cell editor),
-    // let that QLineEdit handle undo natively.
     if (auto* lineEdit = qobject_cast<QLineEdit*>(QApplication::focusWidget())) {
         if (!lineEdit->isReadOnly() && lineEdit->isUndoAvailable()) {
             lineEdit->undo();
@@ -1154,13 +1740,299 @@ void MainWindow::applyEditorZoom(int zoomDelta)
     QSettings().setValue(QString::fromLatin1(kSettingsEditorZoomKey), m_editorZoomDelta);
 }
 
+void MainWindow::applyPageWidthMode(bool fullWidth)
+{
+    m_fullWidthPage = fullWidth;
+    if (m_pageHeader) {
+        m_pageHeader->setFullWidthMode(fullWidth);
+    }
+    if (!m_pageColumn || !m_canvasRowLayout) {
+        return;
+    }
+
+    m_pageColumn->setMaximumWidth(fullWidth ? QWIDGETSIZE_MAX : kCenteredPageMaxWidth);
+    m_canvasRowLayout->setStretch(0, fullWidth ? 0 : 1);
+    m_canvasRowLayout->setStretch(1, 1000);
+    m_canvasRowLayout->setStretch(2, fullWidth ? 0 : 1);
+}
+
+void MainWindow::applyNotionChromeStyles()
+{
+    const NotionPalette np = NotionTheme::paletteFor(palette());
+
+    // Sync global Breeze-harmonized Notion stylesheet only when Light/Dark mode changes
+    // (prevents recursive QEvent::PaletteChange loops on KDE Plasma).
+    if (!m_hasAppliedAppTheme || m_lastAppliedDark != np.isDark) {
+        m_hasAppliedAppTheme = true;
+        m_lastAppliedDark = np.isDark;
+        if (qApp) {
+            qApp->setStyleSheet(NotionTheme::buildAppStyleSheet(np));
+        }
+    }
+
+    if (m_topBar) {
+        m_topBar->setStyleSheet(QStringLiteral(
+            "#NotionTopBar { background-color: %1; border-bottom: 1px solid %2; }"
+            "QToolButton#NotionTopBarBtn { background: transparent; color: %3; border: none; "
+            "border-radius: 5px; padding: 3px 6px; font-size: 12.5px; }"
+            "QToolButton#NotionTopBarBtn:hover { background-color: %4; }"
+            "QToolButton#NotionTopBarBtn:checked { background-color: %5; color: %6; }"
+            "QToolButton#NotionTopBarBtn::menu-indicator { image: none; width: 0px; }")
+                                    .arg(np.canvasBg.name(),
+                                         np.border.name(),
+                                         np.textSecondary.name(),
+                                         np.subtleBg.name(),
+                                         np.activeBg.name(),
+                                         np.textPrimary.name()));
+    }
+
+    if (m_sidebarToggleBtn) {
+        m_sidebarToggleBtn->setIcon(NotionIcons::icon(NotionIcons::Kind::Sidebar, np.textSecondary, 16));
+    }
+    if (m_navBackBtn) {
+        m_navBackBtn->setIcon(NotionIcons::icon(NotionIcons::Kind::Back, np.textSecondary, 15));
+    }
+    if (m_navForwardBtn) {
+        m_navForwardBtn->setIcon(NotionIcons::icon(NotionIcons::Kind::Forward, np.textSecondary, 15));
+    }
+    if (m_previewAction) {
+        m_previewAction->setIcon(NotionIcons::icon(NotionIcons::Kind::Preview, np.textSecondary, 15));
+    }
+    if (m_backlinksAction) {
+        m_backlinksAction->setIcon(NotionIcons::icon(NotionIcons::Kind::Backlinks, np.textSecondary, 15));
+    }
+    if (m_pageMenuBtn) {
+        m_pageMenuBtn->setIcon(NotionIcons::icon(NotionIcons::Kind::More, np.textSecondary, 16));
+    }
+
+    if (m_editorCanvas) {
+        m_editorCanvas->setStyleSheet(QStringLiteral(
+            "#NotionEditorCanvas { background-color: %1; }")
+                                          .arg(np.canvasBg.name()));
+    }
+
+    if (m_welcomePage) {
+        m_welcomePage->setStyleSheet(QStringLiteral(
+            "#NotionWelcomePage { background-color: %1; }")
+                                         .arg(np.canvasBg.name()));
+    }
+    if (m_welcomeBadge) {
+        m_welcomeBadge->setStyleSheet(QStringLiteral(
+            "QLabel { background-color: %1; color: %2; border-radius: 10px; }")
+                                          .arg(np.textPrimary.name(), np.canvasBg.name()));
+    }
+    if (m_welcomeTitle) {
+        m_welcomeTitle->setStyleSheet(QStringLiteral("QLabel { color: %1; }").arg(np.textPrimary.name()));
+    }
+    if (m_welcomeSubtitle) {
+        m_welcomeSubtitle->setStyleSheet(QStringLiteral("QLabel { color: %1; font-size: 13.5px; }")
+                                             .arg(np.textSecondary.name()));
+    }
+    if (m_welcomeTips) {
+        m_welcomeTips->setStyleSheet(QStringLiteral("QLabel { color: %1; font-size: 12px; }")
+                                         .arg(np.textTertiary.name()));
+    }
+    if (m_welcomeNewPageBtn) {
+        m_welcomeNewPageBtn->setIcon(NotionIcons::icon(NotionIcons::Kind::Plus, QColor(Qt::white), 15));
+        m_welcomeNewPageBtn->setStyleSheet(QStringLiteral(
+            "QPushButton { background-color: %1; color: #FFFFFF; border: none; "
+            "border-radius: 6px; padding: 8px 16px; font-weight: 600; font-size: 13px; }"
+            "QPushButton:hover { background-color: %2; }")
+                                               .arg(np.accent.name(), np.accentHover.name()));
+    }
+    const QString secondaryBtnStyle = QStringLiteral(
+        "QPushButton { background-color: %1; color: %2; border: 1px solid %3; "
+        "border-radius: 6px; padding: 8px 14px; font-weight: 500; font-size: 13px; }"
+        "QPushButton:hover { background-color: %4; }")
+                                          .arg(np.elevatedBg.name(),
+                                               np.textPrimary.name(),
+                                               np.strongBorder.name(),
+                                               np.subtleBg.name());
+    if (m_welcomeNewDbBtn) {
+        m_welcomeNewDbBtn->setIcon(NotionIcons::icon(NotionIcons::Kind::Database, np.textSecondary, 15));
+        m_welcomeNewDbBtn->setStyleSheet(secondaryBtnStyle);
+    }
+    if (m_welcomeSearchBtn) {
+        m_welcomeSearchBtn->setIcon(NotionIcons::icon(NotionIcons::Kind::Search, np.textSecondary, 15));
+        m_welcomeSearchBtn->setStyleSheet(secondaryBtnStyle);
+    }
+
+    if (statusBar()) {
+        statusBar()->setStyleSheet(QStringLiteral(
+            "QStatusBar { background-color: %1; color: %2; border-top: 1px solid %3; font-size: 11px; }"
+            "QStatusBar::item { border: none; }")
+                                       .arg(np.canvasBg.name(), np.textTertiary.name(), np.border.name()));
+    }
+
+    updateFavoriteButtonState();
+    updateBreadcrumbs();
+}
+
+void MainWindow::clearActiveDocument()
+{
+    m_isLoadingFile = true;
+    m_previewDebounceTimer->stop();
+    m_wordCountTimer->stop();
+    m_findReplaceBar->closeBar();
+
+    m_pageHeader->clear();
+    {
+        const QSignalBlocker blocker(m_editor);
+        m_editor->clear();
+        m_editor->setReadOnly(true);
+        m_editor->document()->setModified(false);
+    }
+    m_sheetWidget->clear();
+    m_preview->clear();
+
+    m_currentFilePath.clear();
+    m_activeKind = ActiveDocumentKind::None;
+    m_metadataDirty = false;
+    m_editorCanUndo = false;
+    m_editorCanRedo = false;
+    m_isLoadingFile = false;
+
+    m_workspaceStack->setCurrentIndex(2);
+    m_pathStatusLabel->setText(tr("No page open"));
+    m_cursorStatusLabel->setText(QStringLiteral("Offline · Local Files"));
+
+    updateBreadcrumbs();
+    updateFavoriteButtonState();
+    updateActionStates();
+    updateWindowTitle();
+    refreshBacklinksIfVisible();
+}
+
+void MainWindow::updateBreadcrumbs()
+{
+    if (!m_breadcrumbLayout) {
+        return;
+    }
+
+    while (QLayoutItem* item = m_breadcrumbLayout->takeAt(0)) {
+        if (QWidget* w = item->widget()) {
+            w->deleteLater();
+        }
+        delete item;
+    }
+
+    const NotionPalette np = NotionTheme::paletteFor(palette());
+    const QString sepStyle = QStringLiteral("QLabel { color: %1; }").arg(np.textTertiary.name());
+    const QString crumbBtnStyle = QStringLiteral(
+        "QToolButton { background: transparent; color: %1; border: none; border-radius: 4px; "
+        "padding: 2px 6px; font-size: 13px; }"
+        "QToolButton:hover { background-color: %2; color: %3; }")
+                                      .arg(np.textSecondary.name(), np.subtleBg.name(), np.textPrimary.name());
+
+    if (!m_sidebar->hasOpenVault()) {
+        auto* lbl = new QLabel(tr("Folio — Offline Workspace"), m_breadcrumbContainer);
+        lbl->setStyleSheet(sepStyle);
+        m_breadcrumbLayout->addWidget(lbl);
+        m_breadcrumbLayout->addStretch(1);
+        return;
+    }
+
+    const QString vaultName = QDir(m_sidebar->vaultPath()).dirName();
+    auto* rootBtn = new QToolButton(m_breadcrumbContainer);
+    rootBtn->setText(vaultName.isEmpty() ? m_sidebar->vaultPath() : vaultName);
+    rootBtn->setAutoRaise(true);
+    rootBtn->setStyleSheet(crumbBtnStyle);
+    rootBtn->setCursor(Qt::PointingHandCursor);
+    rootBtn->setToolTip(tr("Quick Search across workspace (Ctrl+K)"));
+    connect(rootBtn, &QToolButton::clicked, this, &MainWindow::openQuickSwitcher);
+    m_breadcrumbLayout->addWidget(rootBtn);
+
+    if (m_currentFilePath.isEmpty()) {
+        m_breadcrumbLayout->addStretch(1);
+        return;
+    }
+
+    const QString relPath = QDir(m_sidebar->vaultPath()).relativeFilePath(m_currentFilePath);
+    QStringList parts = relPath.split(QLatin1Char('/'), Qt::SkipEmptyParts);
+    if (parts.isEmpty() || relPath.startsWith(QStringLiteral(".."))) {
+        parts = QStringList{QFileInfo(m_currentFilePath).fileName()};
+    }
+
+    QString cumulativePath = m_sidebar->vaultPath();
+    for (qsizetype i = 0; i < parts.size(); ++i) {
+        auto* slash = new QLabel(QStringLiteral("/"), m_breadcrumbContainer);
+        slash->setStyleSheet(sepStyle);
+        m_breadcrumbLayout->addWidget(slash);
+
+        const bool isLast = (i + 1 == parts.size());
+        cumulativePath = QDir(cumulativePath).filePath(parts.at(i));
+
+        if (!isLast) {
+            auto* folderBtn = new QToolButton(m_breadcrumbContainer);
+            folderBtn->setText(parts.at(i));
+            folderBtn->setAutoRaise(true);
+            folderBtn->setStyleSheet(crumbBtnStyle);
+            folderBtn->setCursor(Qt::PointingHandCursor);
+            const QString folderPath = cumulativePath;
+            connect(folderBtn, &QToolButton::clicked, this, [this, folderPath]() {
+                m_sidebar->selectFile(folderPath);
+            });
+            m_breadcrumbLayout->addWidget(folderBtn);
+        } else {
+            if (m_activeKind == ActiveDocumentKind::Markdown && m_pageHeader) {
+                const PageMetadata meta = m_pageHeader->metadata();
+                const QString title = m_pageHeader->displayTitle();
+                if (!meta.icon.isEmpty()) {
+                    auto* emojiLbl = new QLabel(meta.icon, m_breadcrumbContainer);
+                    m_breadcrumbLayout->addWidget(emojiLbl);
+                } else {
+                    auto* iconLbl = new QLabel(m_breadcrumbContainer);
+                    iconLbl->setPixmap(NotionIcons::icon(NotionIcons::Kind::Page, np.textSecondary, 14).pixmap(14, 14));
+                    m_breadcrumbLayout->addWidget(iconLbl);
+                }
+                auto* pageLbl = new QLabel(title, m_breadcrumbContainer);
+                pageLbl->setStyleSheet(QStringLiteral("QLabel { color: %1; font-weight: 500; font-size: 13px; }")
+                                           .arg(np.textPrimary.name()));
+                m_breadcrumbLayout->addWidget(pageLbl);
+            } else {
+                auto* iconLbl = new QLabel(m_breadcrumbContainer);
+                iconLbl->setPixmap(NotionIcons::icon(NotionIcons::Kind::Database, np.textSecondary, 14).pixmap(14, 14));
+                m_breadcrumbLayout->addWidget(iconLbl);
+
+                auto* pageLbl = new QLabel(QFileInfo(parts.at(i)).completeBaseName(), m_breadcrumbContainer);
+                pageLbl->setStyleSheet(QStringLiteral("QLabel { color: %1; font-weight: 500; font-size: 13px; }")
+                                           .arg(np.textPrimary.name()));
+                m_breadcrumbLayout->addWidget(pageLbl);
+            }
+        }
+    }
+
+    m_breadcrumbLayout->addStretch(1);
+}
+
+void MainWindow::updateFavoriteButtonState()
+{
+    if (!m_favoriteBtn) {
+        return;
+    }
+
+    const bool isMarkdown = (m_activeKind == ActiveDocumentKind::Markdown && !m_currentFilePath.isEmpty());
+    m_favoriteBtn->setVisible(isMarkdown);
+    if (!isMarkdown) {
+        return;
+    }
+
+    const NotionPalette np = NotionTheme::paletteFor(palette());
+    const bool fav = m_pageHeader && m_pageHeader->isFavorite();
+    m_favoriteBtn->setIcon(NotionIcons::icon(
+        fav ? NotionIcons::Kind::StarFilled : NotionIcons::Kind::StarOutline,
+        fav ? np.starGold : np.textSecondary,
+        16));
+    m_favoriteBtn->setToolTip(fav ? tr("Remove from Favorites") : tr("Add to Favorites"));
+}
+
 void MainWindow::createNoteFromTemplate()
 {
     if (!m_sidebar->hasOpenVault()) {
         QMessageBox::information(
             this,
-            tr("No Vault Open"),
-            tr("Please open a vault folder before creating a note from a template."));
+            tr("No Workspace Open"),
+            tr("Please open a local workspace folder before creating a page from a template."));
         return;
     }
 
@@ -1184,8 +2056,8 @@ void MainWindow::createSheetFromTemplate()
     if (!m_sidebar->hasOpenVault()) {
         QMessageBox::information(
             this,
-            tr("No Vault Open"),
-            tr("Please open a vault folder before creating a sheet from a template."));
+            tr("No Workspace Open"),
+            tr("Please open a local workspace folder before creating a database from a template."));
         return;
     }
 
@@ -1233,7 +2105,7 @@ bool MainWindow::saveCurrentFile()
     if (m_activeKind == ActiveDocumentKind::Sheet) {
         QString err;
         if (!m_sheetWidget->saveFile(&err)) {
-            QMessageBox::critical(this, tr("Could Not Save Sheet"), err);
+            QMessageBox::critical(this, tr("Could Not Save Database"), err);
             return false;
         }
         m_vaultIndex->indexSingleFile(m_currentFilePath);
@@ -1248,22 +2120,29 @@ bool MainWindow::saveCurrentFile()
         if (!file.open(QIODevice::WriteOnly | QIODevice::Text)) {
             QMessageBox::critical(
                 this,
-                tr("Could Not Save Note"),
+                tr("Could Not Save Page"),
                 tr("Failed to open \"%1\" for writing: %2").arg(m_currentFilePath, file.errorString()));
             return false;
         }
 
-        const QByteArray utf8 = m_editor->toPlainText().toUtf8();
+        const QString serialized = PageMetadataIO::serializeDocument(
+            m_pageHeader->metadata(),
+            m_editor->toPlainText());
+        const QByteArray utf8 = serialized.toUtf8();
         if (file.write(utf8) != utf8.size() || !file.commit()) {
             QMessageBox::critical(
                 this,
-                tr("Could Not Save Note"),
+                tr("Could Not Save Page"),
                 tr("Failed to save \"%1\": %2").arg(m_currentFilePath, file.errorString()));
             return false;
         }
 
+        m_metadataDirty = false;
         m_editor->document()->setModified(false);
         m_vaultIndex->indexSingleFile(m_currentFilePath);
+        m_sidebar->refreshFavorites();
+        updateActionStates();
+        updateWindowTitle();
         statusBar()->showMessage(tr("Saved %1").arg(QFileInfo(m_currentFilePath).fileName()), 2500);
         return true;
     }
@@ -1289,12 +2168,15 @@ bool MainWindow::createAndOpenNote(const QString& dirPath, const QString& noteTi
         return true;
     }
 
-    const QString initialContent = QStringLiteral("# %1\n\n").arg(cleanTitle);
+    PageMetadata meta;
+    meta.title = cleanTitle;
+    const QString initialContent = PageMetadataIO::serializeDocument(meta, QStringLiteral("\n"));
+
     QSaveFile file(fullPath);
     if (!file.open(QIODevice::WriteOnly | QIODevice::Text)) {
         QMessageBox::critical(
             this,
-            tr("Could Not Create Note"),
+            tr("Could Not Create Page"),
             tr("Failed to create \"%1\": %2").arg(fullPath, file.errorString()));
         return false;
     }
@@ -1303,7 +2185,7 @@ bool MainWindow::createAndOpenNote(const QString& dirPath, const QString& noteTi
     if (file.write(utf8) != utf8.size() || !file.commit()) {
         QMessageBox::critical(
             this,
-            tr("Could Not Create Note"),
+            tr("Could Not Create Page"),
             tr("Failed to write \"%1\": %2").arg(fullPath, file.errorString()));
         return false;
     }
@@ -1338,7 +2220,7 @@ bool MainWindow::createAndOpenSheet(const QString& dirPath, const QString& sheet
 
     QString err;
     if (!SheetIO::saveSheet(fullPath, starter, &err)) {
-        QMessageBox::critical(this, tr("Could Not Create Sheet"), err);
+        QMessageBox::critical(this, tr("Could Not Create Database"), err);
         return false;
     }
 
@@ -1366,6 +2248,21 @@ void MainWindow::restoreWindowState()
     if (savedZoom != 0) {
         applyEditorZoom(savedZoom);
     }
+
+    const bool savedFullWidth = settings.value(QString::fromLatin1(kSettingsFullWidthKey), false).toBool();
+    {
+        const QSignalBlocker blocker(m_fullWidthAction);
+        m_fullWidthAction->setChecked(savedFullWidth);
+    }
+    applyPageWidthMode(savedFullWidth);
+
+    const bool savedShowMenuBar = settings.value(QString::fromLatin1(kSettingsShowMenuBarKey), false).toBool();
+    m_showMenuBar = savedShowMenuBar;
+    {
+        const QSignalBlocker blocker(m_showMenuBarAction);
+        m_showMenuBarAction->setChecked(savedShowMenuBar);
+    }
+    menuBar()->setVisible(savedShowMenuBar);
 }
 
 void MainWindow::saveWindowState() const
@@ -1374,6 +2271,8 @@ void MainWindow::saveWindowState() const
     settings.setValue(QString::fromLatin1(kSettingsGeometryKey), saveGeometry());
     settings.setValue(QString::fromLatin1(kSettingsMainSplitterKey), m_mainSplitter->saveState());
     settings.setValue(QString::fromLatin1(kSettingsEditorZoomKey), m_editorZoomDelta);
+    settings.setValue(QString::fromLatin1(kSettingsFullWidthKey), m_fullWidthPage);
+    settings.setValue(QString::fromLatin1(kSettingsShowMenuBarKey), m_showMenuBar);
     if (!m_currentFilePath.isEmpty()) {
         settings.setValue(QString::fromLatin1(kSettingsLastActiveFileKey), m_currentFilePath);
     }
@@ -1386,11 +2285,13 @@ void MainWindow::updateWindowTitle()
         return;
     }
 
-    const QString fileName = QFileInfo(m_currentFilePath).fileName();
+    const QString displayName = (m_activeKind == ActiveDocumentKind::Markdown && m_pageHeader)
+        ? m_pageHeader->displayTitle()
+        : QFileInfo(m_currentFilePath).fileName();
     const bool modified = isActiveDocumentModified();
     setWindowTitle(
         QStringLiteral("%1%2 — Folio")
-            .arg(modified ? QStringLiteral("*") : QString(), fileName));
+            .arg(modified ? QStringLiteral("*") : QString(), displayName));
 }
 
 void MainWindow::updateActionStates()
@@ -1403,17 +2304,26 @@ void MainWindow::updateActionStates()
 
     m_navBackAction->setEnabled(m_navIndex > 0);
     m_navForwardAction->setEnabled(m_navIndex >= 0 && m_navIndex + 1 < m_navHistory.size());
+    m_navBackBtn->setEnabled(m_navBackAction->isEnabled());
+    m_navForwardBtn->setEnabled(m_navForwardAction->isEnabled());
 
     m_newNoteAction->setEnabled(vaultOpen);
     m_newFromTemplateAction->setEnabled(vaultOpen);
     m_newSheetFromTemplateAction->setEnabled(vaultOpen);
     m_newFolderAction->setEnabled(vaultOpen);
     m_quickSwitcherAction->setEnabled(vaultOpen);
+    m_openTrashAction->setEnabled(vaultOpen);
+
     m_saveAction->setEnabled(modified);
+    m_duplicatePageAction->setEnabled(docOpen);
+    m_moveToTrashAction->setEnabled(docOpen && vaultOpen);
+    m_exportHtmlAction->setEnabled(markdownActive);
+    m_fullWidthAction->setEnabled(markdownActive);
 
     m_findAction->setEnabled(markdownActive);
     m_replaceAction->setEnabled(markdownActive);
-    m_previewAction->setEnabled(!sheetActive);
+    m_previewAction->setEnabled(markdownActive);
+    m_previewBtn->setVisible(markdownActive);
     m_toggleBoardAction->setEnabled(sheetActive);
 
     const bool canUndo = (markdownActive && m_editorCanUndo) || (sheetActive && m_sheetWidget->canUndo());
@@ -1428,7 +2338,7 @@ bool MainWindow::isActiveDocumentModified() const
         return m_sheetWidget && m_sheetWidget->isModified();
     }
     if (m_activeKind == ActiveDocumentKind::Markdown) {
-        return m_editor && m_editor->document()->isModified();
+        return (m_editor && m_editor->document()->isModified()) || m_metadataDirty;
     }
     return false;
 }

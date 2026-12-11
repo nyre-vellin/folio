@@ -1,6 +1,7 @@
 #include "KanbanView.h"
 
 #include "FormulaEvaluator.h"
+#include "NotionTheme.h"
 #include "SheetModel.h"
 
 #include <QAction>
@@ -39,16 +40,6 @@ namespace {
 
 constexpr auto kKanbanRowMimeType = "application/x-folio-kanban-row";
 constexpr auto kUncategorizedLabel = "Uncategorized";
-
-QColor blendColor(const QColor& a, const QColor& b, qreal t)
-{
-    const qreal clamped = std::clamp(t, 0.0, 1.0);
-    return QColor::fromRgbF(
-        a.redF() * (1.0 - clamped) + b.redF() * clamped,
-        a.greenF() * (1.0 - clamped) + b.greenF() * clamped,
-        a.blueF() * (1.0 - clamped) + b.blueF() * clamped,
-        1.0);
-}
 
 QString toCssHex(const QColor& c)
 {
@@ -137,16 +128,11 @@ protected:
 private:
     void applyCardPalette()
     {
-        const QPalette pal = palette();
-        const QColor base = pal.color(QPalette::Base);
-        const QColor text = pal.color(QPalette::Text);
-        const bool dark = base.lightnessF() < 0.5;
-        const QColor cardBg = dark ? blendColor(base, QColor(255, 255, 255), 0.05) : base;
-        const QColor border = blendColor(text, base, dark ? 0.78 : 0.82);
-
+        const NotionPalette np = NotionTheme::paletteFor(palette());
         setStyleSheet(QStringLiteral(
-                          "QFrame#KanbanCard { background-color: %1; border: 1px solid %2; border-radius: 6px; }")
-                          .arg(toCssHex(cardBg), toCssHex(border)));
+                          "QFrame#KanbanCard { background-color: %1; border: 1px solid %2; border-radius: 7px; }"
+                          "QFrame#KanbanCard:hover { border: 1px solid %3; }")
+                          .arg(toCssHex(np.elevatedBg), toCssHex(np.border), toCssHex(np.strongBorder)));
     }
 
     void showContextMenu(const QPoint& pos)
@@ -254,23 +240,14 @@ protected:
 private:
     void applyColumnStyle(bool dragHighlight)
     {
-        const QPalette pal = palette();
-        const QColor windowBg = pal.color(QPalette::Window);
-        const QColor base = pal.color(QPalette::Base);
-        const QColor text = pal.color(QPalette::Text);
-        const QColor accent = pal.color(QPalette::Highlight);
-        const bool dark = base.lightnessF() < 0.5;
-
-        const QColor colBg = dark
-            ? blendColor(windowBg, QColor(255, 255, 255), 0.03)
-            : blendColor(windowBg, QColor(0, 0, 0), 0.035);
-        const QColor border = dragHighlight
-            ? accent
-            : blendColor(text, base, dark ? 0.82 : 0.85);
+        const NotionPalette np = NotionTheme::paletteFor(palette());
+        const QColor border = dragHighlight ? np.accent : np.border;
 
         setStyleSheet(QStringLiteral(
                           "QFrame#KanbanColumn { background-color: %1; border: %2px solid %3; border-radius: 8px; }")
-                          .arg(toCssHex(colBg), dragHighlight ? QStringLiteral("2") : QStringLiteral("1"), toCssHex(border)));
+                          .arg(toCssHex(np.sidebarBg),
+                               dragHighlight ? QStringLiteral("2") : QStringLiteral("1"),
+                               toCssHex(border)));
     }
 
     QString m_groupName;
@@ -545,21 +522,11 @@ void KanbanView::rebuildBoard()
         groupRows.append(QVector<int>{});
     }
 
-    const QPalette pal = palette();
-    const QColor base = pal.color(QPalette::Base);
-    const QColor text = pal.color(QPalette::Text);
-    const bool dark = base.lightnessF() < 0.5;
-    const QColor mutedText = blendColor(text, base, dark ? 0.36 : 0.42);
-    const QColor badgeBg = dark
-        ? blendColor(base, QColor(255, 255, 255), 0.10)
-        : blendColor(base, QColor(0, 0, 0), 0.06);
-    QColor linkColor = pal.color(QPalette::Link);
-    if (!linkColor.isValid()) {
-        linkColor = pal.color(QPalette::Highlight);
-    }
-    if (dark && linkColor.lightnessF() < 0.58) {
-        linkColor = blendColor(linkColor, QColor(255, 255, 255), 0.35);
-    }
+    const NotionPalette np = NotionTheme::paletteFor(palette());
+    m_boardCanvas->setStyleSheet(QStringLiteral("background-color: %1;").arg(toCssHex(np.canvasBg)));
+    const QColor mutedText = np.textSecondary;
+    const QColor badgeBg = np.subtleBg;
+    const QColor linkColor = np.accent;
 
     auto dropHandler = [this](int sourceRow, const QString& targetGroup) {
         moveCardToGroup(sourceRow, targetGroup);
@@ -571,26 +538,28 @@ void KanbanView::rebuildBoard()
 
         auto* colFrame = new KanbanColumnWidget(groupName, dropHandler, m_boardCanvas);
         auto* colLayout = new QVBoxLayout(colFrame);
-        colLayout->setContentsMargins(8, 8, 8, 8);
+        colLayout->setContentsMargins(9, 9, 9, 9);
         colLayout->setSpacing(8);
 
-        // Column header with title + card count badge.
+        // Authentic Notion pastel status pill header + subtle count.
         auto* headerRow = new QHBoxLayout();
-        headerRow->setContentsMargins(2, 0, 2, 0);
-        headerRow->setSpacing(6);
+        headerRow->setContentsMargins(2, 0, 2, 2);
+        headerRow->setSpacing(7);
 
+        const NotionTagColors pill = NotionTheme::tagColors(groupName, np.isDark);
         auto* colTitle = new QLabel(groupName, colFrame);
-        QFont titleFont = colTitle->font();
-        titleFont.setBold(true);
-        colTitle->setFont(titleFont);
-        colTitle->setWordWrap(false);
-        headerRow->addWidget(colTitle, 1);
+        colTitle->setStyleSheet(
+            QStringLiteral("background-color: %1; color: %2; border-radius: 4px; "
+                           "padding: 2px 8px; font-size: 12px; font-weight: 600;")
+                .arg(toCssHex(pill.bg), toCssHex(pill.fg)));
+        headerRow->addWidget(colTitle, 0);
 
         auto* countLabel = new QLabel(QString::number(cardRowIndices.size()), colFrame);
         countLabel->setStyleSheet(
-            QStringLiteral("background-color: %1; color: %2; border-radius: 8px; padding: 1px 7px; font-size: 11px;")
-                .arg(toCssHex(badgeBg), toCssHex(mutedText)));
+            QStringLiteral("color: %1; font-size: 12px; font-weight: 500;")
+                .arg(toCssHex(np.textTertiary)));
         headerRow->addWidget(countLabel, 0);
+        headerRow->addStretch(1);
         colLayout->addLayout(headerRow);
 
         // Vertically scrollable list of cards inside this column.
@@ -743,9 +712,17 @@ void KanbanView::rebuildBoard()
         cardScroll->setWidget(cardsContainer);
         colLayout->addWidget(cardScroll, 1);
 
-        // "+ Add Card" button at bottom of column.
-        auto* addCardBtn = new QPushButton(tr("+ Add Card"), colFrame);
+        // "+ New" Notion-style subtle footer button at bottom of column.
+        auto* addCardBtn = new QPushButton(tr("+ New"), colFrame);
         addCardBtn->setFlat(true);
+        addCardBtn->setCursor(Qt::PointingHandCursor);
+        addCardBtn->setStyleSheet(QStringLiteral(
+            "QPushButton { background: transparent; color: %1; border: none; border-radius: 5px; "
+            "padding: 5px 8px; text-align: left; font-size: 12.5px; }"
+            "QPushButton:hover { background-color: %2; color: %3; }")
+                                      .arg(toCssHex(np.textSecondary),
+                                           toCssHex(np.subtleBg),
+                                           toCssHex(np.textPrimary)));
         connect(addCardBtn, &QPushButton::clicked, this, [this, groupName]() {
             addCardInGroup(groupName);
         });

@@ -1,25 +1,38 @@
 #include "MainWindow.h"
+#include "NotionTheme.h"
 
 #include <QApplication>
 #include <QCommandLineParser>
 #include <QFileInfo>
+#include <QFont>
 #include <QGuiApplication>
 #include <QIcon>
 
 int main(int argc, char* argv[])
 {
+    // Razor-sharp fractional HiDPI scaling on Fedora KDE Plasma 6 (Wayland & X11).
+    QGuiApplication::setHighDpiScaleFactorRoundingPolicy(
+        Qt::HighDpiScaleFactorRoundingPolicy::PassThrough);
+
     QApplication app(argc, argv);
 
     QCoreApplication::setOrganizationName(QStringLiteral("FolioPKM"));
     QCoreApplication::setOrganizationDomain(QStringLiteral("foliopkm.local"));
     QCoreApplication::setApplicationName(QStringLiteral("Folio"));
-    QCoreApplication::setApplicationVersion(QStringLiteral("0.4.0"));
+    QCoreApplication::setApplicationVersion(QStringLiteral("0.6.0"));
     QGuiApplication::setDesktopFileName(QStringLiteral("folio"));
     QApplication::setWindowIcon(QIcon(QStringLiteral(":/icons/app_icon.svg")));
 
+    QFont uiFont(NotionTheme::preferredProseFontFamily());
+    if (uiFont.pointSizeF() <= 0.0) {
+        uiFont.setPointSizeF(10.0);
+    }
+    app.setFont(uiFont);
+    NotionTheme::applyToApplication(app);
+
     QCommandLineParser parser;
     parser.setApplicationDescription(
-        QStringLiteral("Offline-first C++20 & Qt 6 personal knowledge manager"));
+        QStringLiteral("Offline-first Notion-style C++20 & Qt 6 personal knowledge workspace"));
     parser.addHelpOption();
     parser.addVersionOption();
     parser.addPositionalArgument(

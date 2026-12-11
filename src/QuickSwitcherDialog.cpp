@@ -1,8 +1,12 @@
 #include "QuickSwitcherDialog.h"
 
+#include "NotionIcons.h"
+#include "NotionTheme.h"
+#include "SheetIO.h"
 #include "VaultIndex.h"
 
 #include <QAbstractItemView>
+#include <QAction>
 #include <QApplication>
 #include <QColor>
 #include <QEvent>
@@ -30,6 +34,7 @@ constexpr int kRoleKind = Qt::UserRole + 1;
 constexpr int kRolePath = Qt::UserRole + 2;
 constexpr int kRoleSubtitle = Qt::UserRole + 3;
 constexpr int kRoleNewTitle = Qt::UserRole + 4;
+constexpr int kRoleIcon = Qt::UserRole + 5;
 
 enum ItemKind : int {
     KindExistingNote = 0,
@@ -45,14 +50,14 @@ public:
                                  const QModelIndex& index) const override
     {
         QFont titleFont = option.font;
-        titleFont.setBold(true);
+        titleFont.setWeight(QFont::DemiBold);
         QFont subFont = option.font;
         subFont.setPointSizeF(std::max(8.5, subFont.pointSizeF() - 1.0));
 
         const int titleH = QFontMetrics(titleFont).height();
         const int subH = QFontMetrics(subFont).height();
         const bool hasSub = !index.data(kRoleSubtitle).toString().isEmpty();
-        const int totalH = hasSub ? (titleH + subH + 16) : (titleH + 16);
+        const int totalH = hasSub ? (titleH + subH + 18) : (titleH + 18);
         return QSize(option.rect.width(), totalH);
     }
 
@@ -63,32 +68,63 @@ public:
         QStyleOptionViewItem opt = option;
         initStyleOption(&opt, index);
 
-        painter->save();
-        opt.text.clear();
-        opt.icon = QIcon();
-        QApplication::style()->drawControl(QStyle::CE_ItemViewItem, &opt, painter, opt.widget);
-
+        const NotionPalette np = NotionTheme::paletteFor(opt.palette);
         const bool selected = opt.state.testFlag(QStyle::State_Selected);
+        const bool hovered = opt.state.testFlag(QStyle::State_MouseOver);
         const bool isCreate = (index.data(kRoleKind).toInt() == KindCreateNewNote);
 
-        const QRect contentRect = opt.rect.adjusted(12, 7, -12, -7);
+        painter->save();
+        painter->setRenderHint(QPainter::Antialiasing, true);
+
+        const QRect pillRect = opt.rect.adjusted(6, 2, -6, -2);
+        if (selected) {
+            painter->setPen(Qt::NoPen);
+            painter->setBrush(np.activeBg);
+            painter->drawRoundedRect(pillRect, 6, 6);
+        } else if (hovered) {
+            painter->setPen(Qt::NoPen);
+            painter->setBrush(np.subtleBg);
+            painter->drawRoundedRect(pillRect, 6, 6);
+        }
+
+        const QRect contentRect = pillRect.adjusted(10, 6, -10, -6);
+
+        // Leading page emoji or crisp vector icon
+        const int iconColWidth = 24;
+        const QRect iconRect(contentRect.left(), contentRect.top() + (contentRect.height() - 18) / 2, 18, 18);
+        const QString customEmoji = index.data(kRoleIcon).toString().trimmed();
+
+        if (!customEmoji.isEmpty()) {
+            painter->setPen(np.textPrimary);
+            painter->drawText(iconRect, Qt::AlignCenter, customEmoji);
+        } else if (isCreate) {
+            const QIcon plusIcon = NotionIcons::icon(NotionIcons::Kind::Plus, np.accent, 15);
+            plusIcon.paint(painter, iconRect, Qt::AlignCenter);
+        } else {
+            const QString path = index.data(kRolePath).toString();
+            const NotionIcons::Kind kind = SheetIO::isSheetFile(path)
+                ? NotionIcons::Kind::Database
+                : NotionIcons::Kind::Page;
+            const QIcon vecIcon = NotionIcons::icon(kind, np.textSecondary, 15);
+            vecIcon.paint(painter, iconRect, Qt::AlignCenter);
+        }
+
+        const int textLeft = contentRect.left() + iconColWidth;
+        const int textWidth = std::max(40, contentRect.width() - iconColWidth);
 
         QFont titleFont = opt.font;
-        titleFont.setBold(true);
+        titleFont.setWeight(QFont::DemiBold);
         const QFontMetrics titleMetrics(titleFont);
 
-        QColor titleColor = selected
-            ? opt.palette.color(QPalette::HighlightedText)
-            : (isCreate ? opt.palette.color(QPalette::Link) : opt.palette.color(QPalette::Text));
-
+        const QColor titleColor = isCreate ? np.accent : np.textPrimary;
         const QString titleText = titleMetrics.elidedText(
             index.data(Qt::DisplayRole).toString(),
             Qt::ElideRight,
-            contentRect.width());
+            textWidth);
 
         painter->setFont(titleFont);
         painter->setPen(titleColor);
-        const QRect titleRect(contentRect.left(), contentRect.top(), contentRect.width(), titleMetrics.height());
+        const QRect titleRect(textLeft, contentRect.top(), textWidth, titleMetrics.height());
         painter->drawText(titleRect, Qt::AlignLeft | Qt::AlignVCenter, titleText);
 
         const QString subtitle = index.data(kRoleSubtitle).toString();
@@ -97,23 +133,13 @@ public:
             subFont.setPointSizeF(std::max(8.5, subFont.pointSizeF() - 1.0));
             const QFontMetrics subMetrics(subFont);
 
-            QColor subColor = selected
-                ? opt.palette.color(QPalette::HighlightedText)
-                : opt.palette.color(QPalette::PlaceholderText);
-            if (!subColor.isValid()) {
-                subColor = opt.palette.color(QPalette::Mid);
-            }
-            if (selected) {
-                subColor.setAlphaF(0.85);
-            }
-
-            const QString elidedSub = subMetrics.elidedText(subtitle, Qt::ElideRight, contentRect.width());
+            const QString elidedSub = subMetrics.elidedText(subtitle, Qt::ElideRight, textWidth);
             painter->setFont(subFont);
-            painter->setPen(subColor);
+            painter->setPen(np.textTertiary);
             const QRect subRect(
-                contentRect.left(),
+                textLeft,
                 titleRect.bottom() + 2,
-                contentRect.width(),
+                textWidth,
                 subMetrics.height());
             painter->drawText(subRect, Qt::AlignLeft | Qt::AlignVCenter, elidedSub);
         }
@@ -129,32 +155,48 @@ QuickSwitcherDialog::QuickSwitcherDialog(const VaultIndex* index, QWidget* paren
     , m_index(index)
 {
     setModal(true);
-    setMinimumWidth(560);
-    setMaximumHeight(480);
+    setMinimumWidth(580);
+    setMaximumHeight(490);
+
+    const NotionPalette np = NotionTheme::paletteFor(palette());
 
     auto* outerLayout = new QVBoxLayout(this);
     outerLayout->setContentsMargins(0, 0, 0, 0);
 
     auto* frame = new QFrame(this);
-    frame->setFrameShape(QFrame::StyledPanel);
-    frame->setFrameShadow(QFrame::Plain);
+    frame->setObjectName(QStringLiteral("NotionCommandPalette"));
+    frame->setAttribute(Qt::WA_StyledBackground, true);
+    frame->setStyleSheet(QStringLiteral(
+        "#NotionCommandPalette { background-color: %1; border: 1px solid %2; border-radius: 10px; }"
+        "QLineEdit#NotionPaletteInput { background: transparent; color: %3; border: none; "
+        "padding: 10px 8px; font-size: 14px; }"
+        "QListWidget#NotionPaletteList { background: transparent; border: none; outline: none; }")
+                             .arg(np.elevatedBg.name(), np.strongBorder.name(), np.textPrimary.name()));
     outerLayout->addWidget(frame);
 
     auto* layout = new QVBoxLayout(frame);
-    layout->setContentsMargins(10, 10, 10, 8);
-    layout->setSpacing(8);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(0);
 
     m_searchInput = new QLineEdit(frame);
-    m_searchInput->setPlaceholderText(tr("Jump to note or search content..."));
+    m_searchInput->setObjectName(QStringLiteral("NotionPaletteInput"));
+    m_searchInput->setPlaceholderText(tr("Search pages, databases, or content…"));
     m_searchInput->setClearButtonEnabled(true);
-    QFont inputFont = m_searchInput->font();
-    inputFont.setPointSizeF(std::max(11.0, inputFont.pointSizeF() + 1.0));
-    m_searchInput->setFont(inputFont);
+    m_searchInput->addAction(
+        NotionIcons::icon(NotionIcons::Kind::Search, np.textTertiary, 16),
+        QLineEdit::LeadingPosition);
     m_searchInput->installEventFilter(this);
     layout->addWidget(m_searchInput);
 
+    auto* topDivider = new QFrame(frame);
+    topDivider->setFixedHeight(1);
+    topDivider->setStyleSheet(QStringLiteral("background-color: %1;").arg(np.border.name()));
+    layout->addWidget(topDivider);
+
     m_resultsList = new QListWidget(frame);
+    m_resultsList->setObjectName(QStringLiteral("NotionPaletteList"));
     m_resultsList->setFrameShape(QFrame::NoFrame);
+    m_resultsList->setMouseTracking(true);
     m_resultsList->setSelectionMode(QAbstractItemView::SingleSelection);
     m_resultsList->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     m_resultsList->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
@@ -162,13 +204,15 @@ QuickSwitcherDialog::QuickSwitcherDialog(const VaultIndex* index, QWidget* paren
     m_resultsList->setItemDelegate(new SearchResultDelegate(m_resultsList));
     layout->addWidget(m_resultsList, 1);
 
-    m_hintLabel = new QLabel(tr("Up/Down: Navigate   Enter: Open   Esc: Close"), frame);
-    QFont hintFont = m_hintLabel->font();
-    hintFont.setPointSizeF(std::max(8.5, hintFont.pointSizeF() - 1.0));
-    m_hintLabel->setFont(hintFont);
-    QPalette hintPal = m_hintLabel->palette();
-    hintPal.setColor(QPalette::WindowText, palette().color(QPalette::PlaceholderText));
-    m_hintLabel->setPalette(hintPal);
+    auto* bottomDivider = new QFrame(frame);
+    bottomDivider->setFixedHeight(1);
+    bottomDivider->setStyleSheet(QStringLiteral("background-color: %1;").arg(np.border.name()));
+    layout->addWidget(bottomDivider);
+
+    m_hintLabel = new QLabel(tr("↑↓ Navigate   ·   ↵ Open   ·   Esc Close"), frame);
+    m_hintLabel->setStyleSheet(QStringLiteral(
+        "QLabel { color: %1; padding: 7px 14px; font-size: 11px; }")
+                                   .arg(np.textTertiary.name()));
     layout->addWidget(m_hintLabel);
 
     connect(m_searchInput, &QLineEdit::textChanged, this, &QuickSwitcherDialog::onQueryChanged);
@@ -261,6 +305,7 @@ void QuickSwitcherDialog::populateResults(const QString& query)
         auto* item = new QListWidgetItem(res.title, m_resultsList);
         item->setData(kRoleKind, KindExistingNote);
         item->setData(kRolePath, res.absPath);
+        item->setData(kRoleIcon, res.icon);
 
         if (!res.snippet.isEmpty()) {
             item->setData(kRoleSubtitle, QStringLiteral("%1  ·  %2").arg(res.relPath, res.snippet));
@@ -279,11 +324,11 @@ void QuickSwitcherDialog::populateResults(const QString& query)
         && isValidNewNoteTitle(cleanedQuery)
         && !m_index->hasExactTitleMatch(cleanedQuery)) {
         auto* createItem = new QListWidgetItem(
-            tr("Create new note \"%1.md\"").arg(cleanedQuery),
+            tr("Create new page \"%1\"").arg(cleanedQuery),
             m_resultsList);
         createItem->setData(kRoleKind, KindCreateNewNote);
         createItem->setData(kRoleNewTitle, cleanedQuery);
-        createItem->setData(kRoleSubtitle, tr("Create and open in vault"));
+        createItem->setData(kRoleSubtitle, tr("Create and open in workspace"));
     }
 
     if (m_resultsList->count() > 0) {

@@ -9,6 +9,7 @@
 class BacklinksPanel;
 class FindReplaceBar;
 class MarkdownEditor;
+class PageHeaderWidget;
 class SheetWidget;
 class VaultIndex;
 class VaultSidebar;
@@ -16,12 +17,18 @@ class VaultSidebar;
 class QAction;
 class QCloseEvent;
 class QEvent;
+class QFrame;
+class QHBoxLayout;
 class QLabel;
+class QMenu;
+class QPushButton;
 class QSplitter;
 class QStackedWidget;
 class QTextBrowser;
 class QTimer;
+class QToolButton;
 class QUrl;
+class QWidget;
 
 class MainWindow final : public QMainWindow
 {
@@ -43,7 +50,11 @@ private slots:
     void onVaultChanged(const QString& vaultPath);
     void onFileSelected(const QString& filePath);
     void onNoteCreatedInSidebar(const QString& filePath);
+    void onFileRenamedInSidebar(const QString& oldPath, const QString& newPath);
+    void onFileMovedToTrashInSidebar(const QString& oldPath);
+    void onFavoriteToggledOnDisk(const QString& filePath, bool isFavorite);
     void onEditorTextChanged();
+    void onPageMetadataChanged();
     void onDocumentModificationChanged(bool modified);
     void onSheetModificationChanged(bool modified);
     void onCursorPositionChanged();
@@ -54,6 +65,14 @@ private slots:
     void onBacklinksToggled(bool visible);
     void onBacklinksDockVisibilityChanged(bool visible);
     void onBoardViewToggled(bool boardActive);
+    void onSidebarToggled(bool visible);
+    void onFullWidthToggled(bool fullWidth);
+    void onShowMenuBarToggled(bool visible);
+    void onFavoriteButtonClicked();
+    void duplicateCurrentPage();
+    void moveCurrentPageToTrash();
+    void exportCurrentPageToHtml();
+    void openTrashDialog();
     void renderPreviewNow();
     void updateMarkdownStatsNow();
     void syncPreviewScroll();
@@ -81,17 +100,24 @@ private:
         Sheet,
     };
 
-    void setupActionsAndToolbar();
+    void setupActionsAndMenus();
     void setupCentralWorkspace();
+    void setupTopBar(QWidget* parent);
     void setupBacklinksDock();
     void setupStatusBar();
     void restoreWindowState();
     void saveWindowState() const;
     void applyEditorZoom(int zoomDelta);
+    void applyPageWidthMode(bool fullWidth);
+    void applyNotionChromeStyles();
+    void clearActiveDocument();
     void recordNavigation(const QString& canonicalPath);
+    void updateBreadcrumbs();
+    void updateFavoriteButtonState();
     void updateMarkdownStatusLabel();
     void updateWindowTitle();
     void updateActionStates();
+    [[nodiscard]] QString buildPreviewMarkdown() const;
     bool createAndOpenNote(const QString& dirPath, const QString& noteTitle);
     bool createAndOpenSheet(const QString& dirPath, const QString& sheetFileName);
     [[nodiscard]] bool isActiveDocumentModified() const;
@@ -102,10 +128,28 @@ private:
     static constexpr int kMinZoomDelta = -4;
     static constexpr int kMaxZoomDelta = 14;
     static constexpr int kMaxNavHistory = 100;
+    static constexpr int kCenteredPageMaxWidth = 860;
 
     VaultIndex* m_vaultIndex{nullptr};
     VaultSidebar* m_sidebar{nullptr};
+
+    QFrame* m_topBar{nullptr};
+    QToolButton* m_sidebarToggleBtn{nullptr};
+    QToolButton* m_navBackBtn{nullptr};
+    QToolButton* m_navForwardBtn{nullptr};
+    QWidget* m_breadcrumbContainer{nullptr};
+    QHBoxLayout* m_breadcrumbLayout{nullptr};
+    QToolButton* m_favoriteBtn{nullptr};
+    QToolButton* m_previewBtn{nullptr};
+    QToolButton* m_backlinksBtn{nullptr};
+    QToolButton* m_pageMenuBtn{nullptr};
+    QMenu* m_pageOptionsMenu{nullptr};
+
     QStackedWidget* m_workspaceStack{nullptr};
+    QWidget* m_editorCanvas{nullptr};
+    QHBoxLayout* m_canvasRowLayout{nullptr};
+    QWidget* m_pageColumn{nullptr};
+    PageHeaderWidget* m_pageHeader{nullptr};
     MarkdownEditor* m_editor{nullptr};
     FindReplaceBar* m_findReplaceBar{nullptr};
     QTextBrowser* m_preview{nullptr};
@@ -117,6 +161,9 @@ private:
     QTimer* m_wordCountTimer{nullptr};
 
     QAction* m_openVaultAction{nullptr};
+    QAction* m_toggleSidebarAction{nullptr};
+    QAction* m_fullWidthAction{nullptr};
+    QAction* m_showMenuBarAction{nullptr};
     QAction* m_navBackAction{nullptr};
     QAction* m_navForwardAction{nullptr};
     QAction* m_newNoteAction{nullptr};
@@ -124,6 +171,10 @@ private:
     QAction* m_newSheetFromTemplateAction{nullptr};
     QAction* m_newFolderAction{nullptr};
     QAction* m_saveAction{nullptr};
+    QAction* m_duplicatePageAction{nullptr};
+    QAction* m_moveToTrashAction{nullptr};
+    QAction* m_exportHtmlAction{nullptr};
+    QAction* m_openTrashAction{nullptr};
     QAction* m_undoAction{nullptr};
     QAction* m_redoAction{nullptr};
     QAction* m_findAction{nullptr};
@@ -136,6 +187,15 @@ private:
     QAction* m_zoomOutAction{nullptr};
     QAction* m_zoomResetAction{nullptr};
 
+    QWidget* m_welcomePage{nullptr};
+    QLabel* m_welcomeBadge{nullptr};
+    QLabel* m_welcomeTitle{nullptr};
+    QLabel* m_welcomeSubtitle{nullptr};
+    QLabel* m_welcomeTips{nullptr};
+    QPushButton* m_welcomeNewPageBtn{nullptr};
+    QPushButton* m_welcomeNewDbBtn{nullptr};
+    QPushButton* m_welcomeSearchBtn{nullptr};
+
     QLabel* m_pathStatusLabel{nullptr};
     QLabel* m_cursorStatusLabel{nullptr};
 
@@ -147,10 +207,15 @@ private:
 
     ActiveDocumentKind m_activeKind{ActiveDocumentKind::None};
     bool m_isLoadingFile{false};
+    bool m_metadataDirty{false};
+    bool m_fullWidthPage{false};
+    bool m_showMenuBar{false};
+    bool m_hasAppliedAppTheme{false};
+    bool m_lastAppliedDark{false};
     bool m_previewOpenedOnce{false};
     bool m_editorCanUndo{false};
     bool m_editorCanRedo{false};
-    qreal m_editorBasePointSize{11.0};
+    qreal m_editorBasePointSize{11.5};
     int m_editorZoomDelta{0};
     int m_cachedWordCount{0};
     int m_cachedCharCount{0};

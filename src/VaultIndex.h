@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QFuture>
+#include <QHash>
 #include <QObject>
 #include <QString>
 #include <QStringList>
@@ -29,8 +30,17 @@ public:
         QString relPath;
         QString absPath;
         QString title;
+        QString icon;
         QString snippet;
         bool isTitleMatch{false};
+    };
+
+    struct PageSummary {
+        QString relPath;
+        QString absPath;
+        QString displayTitle;
+        QString icon;
+        bool favorite{false};
     };
 
     struct BacklinkItem {
@@ -55,6 +65,8 @@ public:
     void scheduleIncrementalRescan();
 
     [[nodiscard]] QVector<SearchResult> search(const QString& query, int limit = 30) const;
+    [[nodiscard]] QVector<PageSummary> favoriteNotes() const;
+    [[nodiscard]] QHash<QString, PageSummary> pageSummariesByAbsPath() const;
     [[nodiscard]] bool hasExactTitleMatch(const QString& title) const;
     [[nodiscard]] QString resolveWikilinkTarget(const QString& targetTitle) const;
     [[nodiscard]] QVector<BacklinkItem> backlinksForNote(const QString& noteAbsPath) const;
@@ -76,6 +88,9 @@ private:
     bool initializeSchemaLocked();
     bool upsertFileLocked(const QString& relPath,
                           const QString& title,
+                          const QString& displayTitle,
+                          const QString& icon,
+                          bool favorite,
                           qint64 mtimeMs,
                           const QString& content);
     bool deleteRelPathLocked(const QString& relPath);

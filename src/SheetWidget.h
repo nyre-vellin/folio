@@ -3,14 +3,17 @@
 #include <QString>
 #include <QWidget>
 
+class GalleryView;
 class KanbanView;
 class SheetCellDelegate;
 class SheetModel;
 
+class QAction;
 class QButtonGroup;
 class QComboBox;
 class QEvent;
 class QFileSystemWatcher;
+class QFrame;
 class QItemSelection;
 class QLabel;
 class QLineEdit;
@@ -40,6 +43,14 @@ public:
     [[nodiscard]] bool canRedo() const;
     [[nodiscard]] QUndoStack* undoStack() const noexcept;
 
+    enum class ViewMode : int {
+        Table = 0,
+        Board = 1,
+        Gallery = 2,
+    };
+
+    void setViewMode(ViewMode mode);
+    [[nodiscard]] ViewMode viewMode() const noexcept;
     void setBoardViewActive(bool boardActive);
     void toggleViewMode();
     [[nodiscard]] bool isBoardViewActive() const noexcept;
@@ -58,6 +69,7 @@ signals:
 
 protected:
     bool eventFilter(QObject* watched, QEvent* event) override;
+    void changeEvent(QEvent* event) override;
 
 private slots:
     void onCurrentCellChanged(const QModelIndex& current, const QModelIndex& previous);
@@ -69,6 +81,7 @@ private slots:
     void onGroupByColumnChanged(int index);
     void refreshGroupByCombo(bool autoSelectRecommended = false);
     void onAddRow();
+    void onNewDatabaseItem();
     void onRemoveRow();
     void onAddColumn();
     void onRemoveColumn();
@@ -84,6 +97,7 @@ private:
     void deleteSelectedCells();
     void syncFormulaBarFromCurrentCell();
     void updateWatchedSheetFile(const QString& filePath);
+    void applyNotionStyles();
     [[nodiscard]] QModelIndex currentSourceIndex() const;
 
     SheetModel* m_model{nullptr};
@@ -92,23 +106,28 @@ private:
     QStackedWidget* m_viewStack{nullptr};
     QTableView* m_tableView{nullptr};
     KanbanView* m_kanbanView{nullptr};
+    GalleryView* m_galleryView{nullptr};
 
-    QWidget* m_formulaBarContainer{nullptr};
+    QFrame* m_topBarContainer{nullptr};
+    QFrame* m_formulaBarContainer{nullptr};
     QButtonGroup* m_viewModeGroup{nullptr};
     QPushButton* m_tableModeButton{nullptr};
     QPushButton* m_boardModeButton{nullptr};
+    QPushButton* m_galleryModeButton{nullptr};
     QLabel* m_groupByLabel{nullptr};
     QComboBox* m_groupByCombo{nullptr};
 
     QLabel* m_coordLabel{nullptr};
     QLineEdit* m_formulaBar{nullptr};
     QLineEdit* m_filterInput{nullptr};
+    QAction* m_filterSearchAction{nullptr};
     QPushButton* m_addRowButton{nullptr};
     QPushButton* m_removeRowButton{nullptr};
     QPushButton* m_addColButton{nullptr};
     QPushButton* m_removeColButton{nullptr};
     QPushButton* m_openLinkButton{nullptr};
     QPushButton* m_openExternalButton{nullptr};
+    QPushButton* m_newItemButton{nullptr};
 
     QFileSystemWatcher* m_fileWatcher{nullptr};
     QTimer* m_externalChangeTimer{nullptr};

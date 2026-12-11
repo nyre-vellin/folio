@@ -1,7 +1,10 @@
 #include "SheetWidget.h"
 
 #include "FormulaEvaluator.h"
+#include "GalleryView.h"
 #include "KanbanView.h"
+#include "NotionIcons.h"
+#include "NotionTheme.h"
 #include "SheetCellDelegate.h"
 #include "SheetIO.h"
 #include "SheetModel.h"
@@ -22,6 +25,7 @@
 #include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QHeaderView>
+#include <QInputDialog>
 #include <QItemSelection>
 #include <QItemSelectionModel>
 #include <QKeyEvent>
@@ -46,6 +50,7 @@ namespace {
 constexpr int kExternalReloadDebounceMs = 350;
 constexpr int kTableViewIndex = 0;
 constexpr int kBoardViewIndex = 1;
+constexpr int kGalleryViewIndex = 2;
 } // namespace
 
 SheetWidget::SheetWidget(QWidget* parent)
@@ -55,93 +60,134 @@ SheetWidget::SheetWidget(QWidget* parent)
     rootLayout->setContentsMargins(0, 0, 0, 0);
     rootLayout->setSpacing(0);
 
-    // Top row: Segmented Table | Board toggle + Group By selector + Filter + Open in External App.
-    auto* topBarContainer = new QWidget(this);
-    auto* topBarLayout = new QHBoxLayout(topBarContainer);
-    topBarLayout->setContentsMargins(8, 6, 8, 4);
-    topBarLayout->setSpacing(6);
+    // Top row: Notion underline view tabs (Table | Board | Gallery) + Group By + inline Filter + blue "+ New".
+    m_topBarContainer = new QFrame(this);
+    m_topBarContainer->setObjectName(QStringLiteral("NotionDbTopBar"));
+    m_topBarContainer->setAttribute(Qt::WA_StyledBackground, true);
+    auto* topBarLayout = new QHBoxLayout(m_topBarContainer);
+    topBarLayout->setContentsMargins(16, 4, 16, 0);
+    topBarLayout->setSpacing(8);
 
-    auto* segmentedFrame = new QWidget(topBarContainer);
-    auto* segmentedLayout = new QHBoxLayout(segmentedFrame);
-    segmentedLayout->setContentsMargins(0, 0, 0, 0);
-    segmentedLayout->setSpacing(0);
+    auto* tabsContainer = new QWidget(m_topBarContainer);
+    auto* tabsLayout = new QHBoxLayout(tabsContainer);
+    tabsLayout->setContentsMargins(0, 0, 0, 0);
+    tabsLayout->setSpacing(2);
 
-    m_tableModeButton = new QPushButton(tr("Table"), segmentedFrame);
+    m_tableModeButton = new QPushButton(tr("Table"), tabsContainer);
+    m_tableModeButton->setObjectName(QStringLiteral("NotionDbTab"));
     m_tableModeButton->setCheckable(true);
     m_tableModeButton->setChecked(true);
-    m_tableModeButton->setToolTip(tr("Spreadsheet table view (Ctrl+Shift+K)"));
+    m_tableModeButton->setIconSize(QSize(14, 14));
+    m_tableModeButton->setCursor(Qt::PointingHandCursor);
+    m_tableModeButton->setToolTip(tr("Database table view (Ctrl+Shift+K)"));
 
-    m_boardModeButton = new QPushButton(tr("Board"), segmentedFrame);
+    m_boardModeButton = new QPushButton(tr("Board"), tabsContainer);
+    m_boardModeButton->setObjectName(QStringLiteral("NotionDbTab"));
     m_boardModeButton->setCheckable(true);
+    m_boardModeButton->setIconSize(QSize(14, 14));
+    m_boardModeButton->setCursor(Qt::PointingHandCursor);
     m_boardModeButton->setToolTip(tr("Kanban board view grouped by column (Ctrl+Shift+K)"));
+
+    m_galleryModeButton = new QPushButton(tr("Gallery"), tabsContainer);
+    m_galleryModeButton->setObjectName(QStringLiteral("NotionDbTab"));
+    m_galleryModeButton->setCheckable(true);
+    m_galleryModeButton->setIconSize(QSize(14, 14));
+    m_galleryModeButton->setCursor(Qt::PointingHandCursor);
+    m_galleryModeButton->setToolTip(tr("Gallery card grid view (Ctrl+Shift+K)"));
 
     m_viewModeGroup = new QButtonGroup(this);
     m_viewModeGroup->setExclusive(true);
     m_viewModeGroup->addButton(m_tableModeButton, kTableViewIndex);
     m_viewModeGroup->addButton(m_boardModeButton, kBoardViewIndex);
+    m_viewModeGroup->addButton(m_galleryModeButton, kGalleryViewIndex);
     connect(m_viewModeGroup, &QButtonGroup::idClicked, this, &SheetWidget::onViewToggleClicked);
 
-    segmentedLayout->addWidget(m_tableModeButton);
-    segmentedLayout->addWidget(m_boardModeButton);
-    topBarLayout->addWidget(segmentedFrame);
+    tabsLayout->addWidget(m_tableModeButton);
+    tabsLayout->addWidget(m_boardModeButton);
+    tabsLayout->addWidget(m_galleryModeButton);
+    topBarLayout->addWidget(tabsContainer);
 
-    m_groupByLabel = new QLabel(tr("Group By:"), topBarContainer);
-    m_groupByCombo = new QComboBox(topBarContainer);
-    m_groupByCombo->setMinimumWidth(130);
+    m_groupByLabel = new QLabel(tr("Group:"), m_topBarContainer);
+    m_groupByCombo = new QComboBox(m_topBarContainer);
+    m_groupByCombo->setMinimumWidth(124);
     m_groupByLabel->hide();
     m_groupByCombo->hide();
     connect(m_groupByCombo, &QComboBox::currentIndexChanged, this, &SheetWidget::onGroupByColumnChanged);
 
     topBarLayout->addWidget(m_groupByLabel);
     topBarLayout->addWidget(m_groupByCombo);
+    topBarLayout->addStretch(1);
 
-    auto* filterLabel = new QLabel(tr("Filter:"), topBarContainer);
-    topBarLayout->addWidget(filterLabel);
-
-    m_filterInput = new QLineEdit(topBarContainer);
-    m_filterInput->setPlaceholderText(tr("Filter rows across all columns..."));
+    m_filterInput = new QLineEdit(m_topBarContainer);
+    m_filterInput->setObjectName(QStringLiteral("NotionDbFilter"));
+    m_filterInput->setPlaceholderText(tr("Filter…"));
     m_filterInput->setClearButtonEnabled(true);
+    m_filterInput->setMaximumWidth(220);
+    m_filterInput->setMinimumWidth(140);
+    m_filterSearchAction = m_filterInput->addAction(QIcon{}, QLineEdit::LeadingPosition);
     connect(m_filterInput, &QLineEdit::textChanged, this, &SheetWidget::onFilterTextChanged);
-    topBarLayout->addWidget(m_filterInput, 1);
+    topBarLayout->addWidget(m_filterInput);
 
-    m_openLinkButton = new QPushButton(tr("Open Linked Note"), topBarContainer);
+    m_openLinkButton = new QPushButton(tr("Open Link"), m_topBarContainer);
+    m_openLinkButton->setObjectName(QStringLiteral("NotionDbGhostBtn"));
+    m_openLinkButton->setCursor(Qt::PointingHandCursor);
     m_openLinkButton->setEnabled(false);
+    m_openLinkButton->setVisible(false);
     m_openLinkButton->setToolTip(tr("Open the [[wikilink]] in the selected cell (or Ctrl+Click cell)"));
     connect(m_openLinkButton, &QPushButton::clicked, this, &SheetWidget::onOpenLinkedNoteClicked);
     topBarLayout->addWidget(m_openLinkButton);
 
-    m_openExternalButton = new QPushButton(tr("Open in External App"), topBarContainer);
-    m_openExternalButton->setToolTip(tr("Launch this sheet in LibreOffice Calc or your default spreadsheet app"));
+    m_openExternalButton = new QPushButton(tr("Calc"), m_topBarContainer);
+    m_openExternalButton->setObjectName(QStringLiteral("NotionDbGhostBtn"));
+    m_openExternalButton->setIconSize(QSize(14, 14));
+    m_openExternalButton->setCursor(Qt::PointingHandCursor);
+    m_openExternalButton->setToolTip(tr("Open this file in LibreOffice Calc or your default spreadsheet app"));
     connect(m_openExternalButton, &QPushButton::clicked, this, &SheetWidget::onOpenInExternalApp);
     topBarLayout->addWidget(m_openExternalButton);
 
-    rootLayout->addWidget(topBarContainer);
+    m_newItemButton = new QPushButton(tr("New"), m_topBarContainer);
+    m_newItemButton->setObjectName(QStringLiteral("NotionDbNewBtn"));
+    m_newItemButton->setIconSize(QSize(13, 13));
+    m_newItemButton->setCursor(Qt::PointingHandCursor);
+    m_newItemButton->setToolTip(tr("Add a new database item"));
+    connect(m_newItemButton, &QPushButton::clicked, this, &SheetWidget::onNewDatabaseItem);
+    topBarLayout->addWidget(m_newItemButton);
 
-    // Second row (Table mode only): Coordinate badge + Formula bar + structural row/column buttons.
-    m_formulaBarContainer = new QWidget(this);
+    rootLayout->addWidget(m_topBarContainer);
+
+    // Second row (Table mode only): Slim coordinate badge + Formula bar + subtle row/column actions.
+    m_formulaBarContainer = new QFrame(this);
+    m_formulaBarContainer->setObjectName(QStringLiteral("NotionFormulaBar"));
+    m_formulaBarContainer->setAttribute(Qt::WA_StyledBackground, true);
     auto* formulaLayout = new QHBoxLayout(m_formulaBarContainer);
-    formulaLayout->setContentsMargins(8, 2, 8, 6);
+    formulaLayout->setContentsMargins(16, 5, 16, 5);
     formulaLayout->setSpacing(6);
 
     m_coordLabel = new QLabel(QStringLiteral("A1"), m_formulaBarContainer);
+    m_coordLabel->setObjectName(QStringLiteral("NotionCoordBadge"));
     QFont monoFont = QFontDatabase::systemFont(QFontDatabase::FixedFont);
     monoFont.setBold(true);
+    monoFont.setPointSizeF(9.5);
     m_coordLabel->setFont(monoFont);
     m_coordLabel->setAlignment(Qt::AlignCenter);
-    m_coordLabel->setFixedWidth(52);
-    m_coordLabel->setFrameShape(QFrame::StyledPanel);
+    m_coordLabel->setFixedWidth(48);
     formulaLayout->addWidget(m_coordLabel);
 
     m_formulaBar = new QLineEdit(m_formulaBarContainer);
-    m_formulaBar->setPlaceholderText(tr("Cell value or formula (e.g., =SUM(C2:C5), [ ], [[Note]])"));
+    m_formulaBar->setObjectName(QStringLiteral("NotionFormulaInput"));
+    m_formulaBar->setPlaceholderText(tr("Value or formula (e.g., =SUM(C2:C5), [ ], [[Page]])"));
     m_formulaBar->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
     connect(m_formulaBar, &QLineEdit::returnPressed, this, &SheetWidget::onFormulaBarReturnPressed);
     formulaLayout->addWidget(m_formulaBar, 1);
 
     m_addRowButton = new QPushButton(tr("+ Row"), m_formulaBarContainer);
-    m_removeRowButton = new QPushButton(tr("- Row"), m_formulaBarContainer);
+    m_removeRowButton = new QPushButton(tr("− Row"), m_formulaBarContainer);
     m_addColButton = new QPushButton(tr("+ Col"), m_formulaBarContainer);
-    m_removeColButton = new QPushButton(tr("- Col"), m_formulaBarContainer);
+    m_removeColButton = new QPushButton(tr("− Col"), m_formulaBarContainer);
+    for (QPushButton* b : {m_addRowButton, m_removeRowButton, m_addColButton, m_removeColButton}) {
+        b->setObjectName(QStringLiteral("NotionDbGhostBtn"));
+        b->setCursor(Qt::PointingHandCursor);
+    }
 
     connect(m_addRowButton, &QPushButton::clicked, this, &SheetWidget::onAddRow);
     connect(m_removeRowButton, &QPushButton::clicked, this, &SheetWidget::onRemoveRow);
@@ -210,8 +256,12 @@ SheetWidget::SheetWidget(QWidget* parent)
         refreshGroupByCombo(false);
     });
 
-    m_viewStack->addWidget(m_tableView);  // index 0
-    m_viewStack->addWidget(m_kanbanView); // index 1
+    m_galleryView = new GalleryView(m_model, m_viewStack);
+    connect(m_galleryView, &GalleryView::wikilinkActivated, this, &SheetWidget::wikilinkActivated);
+
+    m_viewStack->addWidget(m_tableView);   // index 0
+    m_viewStack->addWidget(m_kanbanView);  // index 1
+    m_viewStack->addWidget(m_galleryView); // index 2
     m_viewStack->setCurrentIndex(kTableViewIndex);
 
     rootLayout->addWidget(m_viewStack, 1);
@@ -225,6 +275,8 @@ SheetWidget::SheetWidget(QWidget* parent)
     m_externalChangeTimer->setSingleShot(true);
     m_externalChangeTimer->setInterval(kExternalReloadDebounceMs);
     connect(m_externalChangeTimer, &QTimer::timeout, this, &SheetWidget::handleExternalFileChange);
+
+    applyNotionStyles();
 }
 
 bool SheetWidget::loadFile(const QString& filePath, QString* errorOut)
@@ -244,6 +296,7 @@ bool SheetWidget::loadFile(const QString& filePath, QString* errorOut)
     }
     m_proxyModel->setFilterFixedString(QString{});
     m_kanbanView->setFilterText(QString{});
+    m_galleryView->setFilterText(QString{});
 
     // Reset to original file order on load; user can click any column header to sort.
     m_proxyModel->sort(-1);
@@ -304,7 +357,7 @@ void SheetWidget::clear()
     }
     m_filePath.clear();
     m_lastKnownMtimeMs = 0;
-    setBoardViewActive(false);
+    setViewMode(ViewMode::Table);
     m_model->clear();
     {
         const QSignalBlocker formulaBlocker(m_formulaBar);
@@ -316,6 +369,7 @@ void SheetWidget::clear()
     }
     m_proxyModel->setFilterFixedString(QString{});
     m_kanbanView->setFilterText(QString{});
+    m_galleryView->setFilterText(QString{});
     m_groupByCombo->clear();
     m_coordLabel->setText(QStringLiteral("--"));
     m_openLinkButton->setEnabled(false);
@@ -355,32 +409,46 @@ QUndoStack* SheetWidget::undoStack() const noexcept
     return m_model->undoStack();
 }
 
-void SheetWidget::setBoardViewActive(bool boardActive)
+void SheetWidget::setViewMode(ViewMode mode)
 {
-    const int targetIndex = boardActive ? kBoardViewIndex : kTableViewIndex;
-    if (m_viewStack->currentIndex() == targetIndex && m_kanbanView->isBoardActive() == boardActive) {
+    const int targetIndex = static_cast<int>(mode);
+    const bool boardActive = (mode == ViewMode::Board);
+    const bool galleryActive = (mode == ViewMode::Gallery);
+    const bool tableActive = (mode == ViewMode::Table);
+
+    if (m_viewStack->currentIndex() == targetIndex
+        && m_kanbanView->isBoardActive() == boardActive
+        && m_galleryView->isGalleryActive() == galleryActive) {
         return;
     }
 
     {
         const QSignalBlocker b1(m_tableModeButton);
         const QSignalBlocker b2(m_boardModeButton);
-        m_tableModeButton->setChecked(!boardActive);
+        const QSignalBlocker b3(m_galleryModeButton);
+        m_tableModeButton->setChecked(tableActive);
         m_boardModeButton->setChecked(boardActive);
+        m_galleryModeButton->setChecked(galleryActive);
     }
 
     m_groupByLabel->setVisible(boardActive);
     m_groupByCombo->setVisible(boardActive);
-    m_formulaBarContainer->setVisible(!boardActive);
-    m_openLinkButton->setVisible(!boardActive);
+    m_formulaBarContainer->setVisible(tableActive);
+    if (!tableActive) {
+        m_openLinkButton->setVisible(false);
+    }
+
+    m_kanbanView->setBoardActive(boardActive);
+    m_galleryView->setGalleryActive(galleryActive);
 
     if (boardActive) {
         refreshGroupByCombo(m_groupByCombo->count() == 0);
-        m_kanbanView->setBoardActive(true);
         m_viewStack->setCurrentIndex(kBoardViewIndex);
         setFocusProxy(m_kanbanView);
+    } else if (galleryActive) {
+        m_viewStack->setCurrentIndex(kGalleryViewIndex);
+        setFocusProxy(m_galleryView);
     } else {
-        m_kanbanView->setBoardActive(false);
         m_viewStack->setCurrentIndex(kTableViewIndex);
         setFocusProxy(m_tableView);
         syncFormulaBarFromCurrentCell();
@@ -390,9 +458,36 @@ void SheetWidget::setBoardViewActive(bool boardActive)
     emit viewModeChanged(boardActive);
 }
 
+SheetWidget::ViewMode SheetWidget::viewMode() const noexcept
+{
+    const int idx = m_viewStack->currentIndex();
+    if (idx == kBoardViewIndex) {
+        return ViewMode::Board;
+    }
+    if (idx == kGalleryViewIndex) {
+        return ViewMode::Gallery;
+    }
+    return ViewMode::Table;
+}
+
+void SheetWidget::setBoardViewActive(bool boardActive)
+{
+    setViewMode(boardActive ? ViewMode::Board : ViewMode::Table);
+}
+
 void SheetWidget::toggleViewMode()
 {
-    setBoardViewActive(!isBoardViewActive());
+    switch (viewMode()) {
+    case ViewMode::Table:
+        setViewMode(ViewMode::Board);
+        break;
+    case ViewMode::Board:
+        setViewMode(ViewMode::Gallery);
+        break;
+    case ViewMode::Gallery:
+        setViewMode(ViewMode::Table);
+        break;
+    }
 }
 
 bool SheetWidget::isBoardViewActive() const noexcept
@@ -412,9 +507,13 @@ bool SheetWidget::isModified() const noexcept
 
 QString SheetWidget::activeCellSummary() const
 {
-    if (isBoardViewActive()) {
+    if (viewMode() == ViewMode::Board) {
         const int cardCount = std::max(0, m_model->rowCount() - 1);
-        return tr("Board  ·  %1 rows × %2 cols").arg(cardCount).arg(m_model->columnCount());
+        return tr("Board  ·  %1 items × %2 props").arg(cardCount).arg(m_model->columnCount());
+    }
+    if (viewMode() == ViewMode::Gallery) {
+        const int cardCount = std::max(0, m_model->rowCount() - 1);
+        return tr("Gallery  ·  %1 items × %2 props").arg(cardCount).arg(m_model->columnCount());
     }
 
     const QModelIndex src = currentSourceIndex();
@@ -470,6 +569,14 @@ bool SheetWidget::eventFilter(QObject* watched, QEvent* event)
     return QWidget::eventFilter(watched, event);
 }
 
+void SheetWidget::changeEvent(QEvent* event)
+{
+    QWidget::changeEvent(event);
+    if (event->type() == QEvent::PaletteChange || event->type() == QEvent::ApplicationPaletteChange) {
+        applyNotionStyles();
+    }
+}
+
 void SheetWidget::onCurrentCellChanged(const QModelIndex& current, const QModelIndex& previous)
 {
     Q_UNUSED(current);
@@ -507,11 +614,18 @@ void SheetWidget::onFilterTextChanged(const QString& text)
 {
     m_proxyModel->setFilterFixedString(text);
     m_kanbanView->setFilterText(text);
+    m_galleryView->setFilterText(text);
 }
 
 void SheetWidget::onViewToggleClicked(int id)
 {
-    setBoardViewActive(id == kBoardViewIndex);
+    if (id == kBoardViewIndex) {
+        setViewMode(ViewMode::Board);
+    } else if (id == kGalleryViewIndex) {
+        setViewMode(ViewMode::Gallery);
+    } else {
+        setViewMode(ViewMode::Table);
+    }
 }
 
 void SheetWidget::onGroupByColumnChanged(int index)
@@ -551,6 +665,35 @@ void SheetWidget::onAddRow()
     } else {
         m_model->appendRow();
     }
+    emit activeCellChanged(activeCellSummary());
+}
+
+void SheetWidget::onNewDatabaseItem()
+{
+    if (!m_model || m_model->columnCount() <= 0) {
+        return;
+    }
+
+    if (viewMode() == ViewMode::Table) {
+        onAddRow();
+        return;
+    }
+
+    bool ok = false;
+    const QString title = QInputDialog::getText(
+        this,
+        tr("New Database Item"),
+        tr("Item title:"),
+        QLineEdit::Normal,
+        QString{},
+        &ok);
+    if (!ok || title.trimmed().isEmpty()) {
+        return;
+    }
+
+    QVector<QString> newRow(m_model->columnCount());
+    newRow[0] = title.trimmed();
+    m_model->appendRowWithValues(newRow, tr("Add Database Item"));
     emit activeCellChanged(activeCellSummary());
 }
 
@@ -800,6 +943,7 @@ void SheetWidget::syncFormulaBarFromCurrentCell()
             m_formulaBar->clear();
         }
         m_openLinkButton->setEnabled(false);
+        m_openLinkButton->setVisible(false);
         return;
     }
 
@@ -810,7 +954,9 @@ void SheetWidget::syncFormulaBarFromCurrentCell()
     }
 
     const QString target = m_model->data(src, SheetModel::WikilinkTargetRole).toString();
-    m_openLinkButton->setEnabled(!target.isEmpty());
+    const bool hasLink = !target.isEmpty();
+    m_openLinkButton->setEnabled(hasLink);
+    m_openLinkButton->setVisible(hasLink && viewMode() == ViewMode::Table);
 }
 
 void SheetWidget::updateWatchedSheetFile(const QString& filePath)
@@ -820,6 +966,98 @@ void SheetWidget::updateWatchedSheetFile(const QString& filePath)
     }
     if (!filePath.isEmpty() && QFileInfo::exists(filePath)) {
         m_fileWatcher->addPath(filePath);
+    }
+}
+
+void SheetWidget::applyNotionStyles()
+{
+    const NotionPalette np = NotionTheme::paletteFor(palette());
+
+    if (m_topBarContainer) {
+        m_topBarContainer->setStyleSheet(QStringLiteral(
+            "#NotionDbTopBar { background-color: %1; border-bottom: 1px solid %2; }"
+            "QPushButton#NotionDbTab { background: transparent; color: %3; border: none; "
+            "border-bottom: 2px solid transparent; border-radius: 0px; padding: 7px 10px 7px 8px; "
+            "font-size: 13px; font-weight: 500; }"
+            "QPushButton#NotionDbTab:hover { color: %4; background-color: %5; "
+            "border-top-left-radius: 5px; border-top-right-radius: 5px; }"
+            "QPushButton#NotionDbTab:checked { color: %4; font-weight: 600; "
+            "border-bottom: 2px solid %4; }"
+            "QPushButton#NotionDbGhostBtn { background: transparent; color: %3; border: none; "
+            "border-radius: 5px; padding: 4px 8px; font-size: 12.5px; }"
+            "QPushButton#NotionDbGhostBtn:hover { background-color: %5; color: %4; }"
+            "QPushButton#NotionDbNewBtn { background-color: %6; color: #FFFFFF; border: none; "
+            "border-radius: 5px; padding: 5px 11px; font-size: 12.5px; font-weight: 600; margin-bottom: 4px; }"
+            "QPushButton#NotionDbNewBtn:hover { background-color: %7; }"
+            "QLineEdit#NotionDbFilter { background-color: transparent; color: %4; "
+            "border: 1px solid transparent; border-radius: 5px; padding: 3px 6px; font-size: 12.5px; margin-bottom: 4px; }"
+            "QLineEdit#NotionDbFilter:hover { background-color: %5; }"
+            "QLineEdit#NotionDbFilter:focus { background-color: %1; border: 1px solid %8; }"
+            "QLabel { color: %3; font-size: 12.5px; }")
+                                             .arg(np.canvasBg.name(),
+                                                  np.border.name(),
+                                                  np.textSecondary.name(),
+                                                  np.textPrimary.name(),
+                                                  np.subtleBg.name(),
+                                                  np.accent.name(),
+                                                  np.accentHover.name(),
+                                                  np.strongBorder.name()));
+    }
+
+    if (m_formulaBarContainer) {
+        m_formulaBarContainer->setStyleSheet(QStringLiteral(
+            "#NotionFormulaBar { background-color: %1; border-bottom: 1px solid %2; }"
+            "QLabel#NotionCoordBadge { background-color: %3; color: %4; border: 1px solid %2; "
+            "border-radius: 4px; padding: 2px 4px; }"
+            "QLineEdit#NotionFormulaInput { background-color: %5; color: %6; border: 1px solid %2; "
+            "border-radius: 4px; padding: 3px 8px; }"
+            "QLineEdit#NotionFormulaInput:focus { border: 1px solid %7; }"
+            "QPushButton#NotionDbGhostBtn { background: transparent; color: %4; border: none; "
+            "border-radius: 4px; padding: 3px 7px; font-size: 12px; }"
+            "QPushButton#NotionDbGhostBtn:hover { background-color: %3; color: %6; }")
+                                                 .arg(np.sidebarBg.name(),
+                                                      np.border.name(),
+                                                      np.subtleBg.name(),
+                                                      np.textSecondary.name(),
+                                                      np.canvasBg.name(),
+                                                      np.textPrimary.name(),
+                                                      np.accent.name()));
+    }
+
+    if (m_tableView) {
+        m_tableView->setStyleSheet(QStringLiteral(
+            "QTableView { background-color: %1; alternate-background-color: %2; color: %3; "
+            "gridline-color: %4; border: none; selection-background-color: %5; selection-color: %3; }"
+            "QHeaderView::section { background-color: %1; color: %6; border: none; "
+            "border-bottom: 1px solid %4; border-right: 1px solid %4; padding: 5px 8px; "
+            "font-size: 12px; font-weight: 500; }"
+            "QTableCornerButton::section { background-color: %1; border: none; "
+            "border-bottom: 1px solid %4; border-right: 1px solid %4; }")
+                                       .arg(np.canvasBg.name(),
+                                            np.sidebarBg.name(),
+                                            np.textPrimary.name(),
+                                            np.border.name(),
+                                            np.activeBg.name(),
+                                            np.textSecondary.name()));
+    }
+
+    if (m_tableModeButton) {
+        m_tableModeButton->setIcon(NotionIcons::icon(NotionIcons::Kind::Table, np.textSecondary, 14));
+    }
+    if (m_boardModeButton) {
+        m_boardModeButton->setIcon(NotionIcons::icon(NotionIcons::Kind::Board, np.textSecondary, 14));
+    }
+    if (m_galleryModeButton) {
+        m_galleryModeButton->setIcon(NotionIcons::icon(NotionIcons::Kind::Gallery, np.textSecondary, 14));
+    }
+    if (m_filterSearchAction) {
+        m_filterSearchAction->setIcon(NotionIcons::icon(NotionIcons::Kind::Search, np.textTertiary, 13));
+    }
+    if (m_openExternalButton) {
+        m_openExternalButton->setIcon(NotionIcons::icon(NotionIcons::Kind::ExternalLink, np.textSecondary, 14));
+    }
+    if (m_newItemButton) {
+        m_newItemButton->setIcon(NotionIcons::icon(NotionIcons::Kind::Plus, QColor(Qt::white), 13));
     }
 }
 

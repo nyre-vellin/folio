@@ -10,10 +10,19 @@
 
 #include <array>
 
+class SlashCommandMenu;
+struct SlashCommandItem;
+
 class QEvent;
+class QFocusEvent;
+class QFrame;
 class QKeyEvent;
 class QMouseEvent;
+class QPaintEvent;
+class QResizeEvent;
 class QTextDocument;
+class QTimer;
+class QWidget;
 
 class MarkdownHighlighter final : public QSyntaxHighlighter
 {
@@ -51,6 +60,7 @@ private:
     QTextCharFormat m_codeBlockFormat;
     QTextCharFormat m_codeFenceLangFormat;
     QTextCharFormat m_blockquoteFormat;
+    QTextCharFormat m_calloutTagFormat;
     QTextCharFormat m_listMarkerFormat;
     QTextCharFormat m_taskUncheckedFormat;
     QTextCharFormat m_taskCheckedFormat;
@@ -87,6 +97,16 @@ public:
 
     [[nodiscard]] MarkdownHighlighter* highlighter() const noexcept;
     [[nodiscard]] QString wikilinkAtPosition(const QPoint& viewportPos) const;
+    void dismissSlashMenu();
+    void dismissFormatBar();
+    void wrapSelection(const QString& prefix, const QString& suffix);
+    void toggleHeadingLevel(int level);
+    void toggleTodoPrefix();
+
+    void paintBlockGutter(QPaintEvent* event);
+    void handleGutterClick(const QPoint& gutterPos);
+    void handleGutterHover(const QPoint& gutterPos);
+    void handleGutterLeave();
 
 signals:
     void wikilinkActivated(const QString& targetTitle);
@@ -96,17 +116,37 @@ protected:
     void keyReleaseEvent(QKeyEvent* event) override;
     void mousePressEvent(QMouseEvent* event) override;
     void mouseMoveEvent(QMouseEvent* event) override;
+    void mouseReleaseEvent(QMouseEvent* event) override;
+    void leaveEvent(QEvent* event) override;
+    void resizeEvent(QResizeEvent* event) override;
+    void focusOutEvent(QFocusEvent* event) override;
     void changeEvent(QEvent* event) override;
+
+private slots:
+    void onSlashCommandChosen(const SlashCommandItem& item);
+    void updateSelectionFormatBar();
 
 private:
     void configureTypography();
+    void setupSelectionFormatBar();
+    void applyNotionEditorStyle();
     void indentSelection();
     void outdentSelection();
     void handleReturnKey();
+    void updateSlashMenuAfterEdit();
+    [[nodiscard]] bool tryToggleCheckboxAtPosition(const QPoint& viewportPos);
     void setPointingCursor(bool enabled);
 
     static constexpr int kTabSpaces = 4;
+    static constexpr int kBlockGutterWidth = 28;
 
     MarkdownHighlighter* m_highlighter{nullptr};
+    SlashCommandMenu* m_slashMenu{nullptr};
+    QWidget* m_blockGutter{nullptr};
+    QFrame* m_formatBar{nullptr};
+    QTimer* m_formatBarTimer{nullptr};
+    int m_slashTriggerPos{-1};
+    int m_hoveredBlockNumber{-1};
+    bool m_gutterPlusHovered{false};
     bool m_pointingCursorActive{false};
 };

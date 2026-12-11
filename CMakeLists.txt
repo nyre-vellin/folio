@@ -1,8 +1,8 @@
 cmake_minimum_required(VERSION 3.22)
 
 project(folio
-    VERSION 0.4.0
-    DESCRIPTION "Offline-first C++20 and Qt 6 personal knowledge management desktop app"
+    VERSION 0.6.0
+    DESCRIPTION "Offline-first Notion-style C++20 and Qt 6 personal knowledge management desktop app"
     LANGUAGES C CXX
 )
 
@@ -19,6 +19,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 find_package(Qt6 6.2 REQUIRED COMPONENTS Widgets Concurrent)
 find_package(SQLite3 REQUIRED)
 
+include(CheckIPOSupported)
 include(FetchContent)
 include(GNUInstallDirs)
 
@@ -94,10 +95,22 @@ endif()
 # ---------------------------------------------------------------------------
 add_executable(folio
     src/main.cpp
+    src/NotionTheme.h
+    src/NotionTheme.cpp
+    src/NotionIcons.h
+    src/NotionIcons.cpp
     src/MainWindow.h
     src/MainWindow.cpp
     src/VaultSidebar.h
     src/VaultSidebar.cpp
+    src/PageMetadata.h
+    src/PageMetadata.cpp
+    src/PageHeaderWidget.h
+    src/PageHeaderWidget.cpp
+    src/SlashCommandMenu.h
+    src/SlashCommandMenu.cpp
+    src/TrashDialog.h
+    src/TrashDialog.cpp
     src/MarkdownHighlighter.h
     src/MarkdownHighlighter.cpp
     src/MarkdownRenderer.h
@@ -124,6 +137,8 @@ add_executable(folio
     src/SheetCellDelegate.cpp
     src/KanbanView.h
     src/KanbanView.cpp
+    src/GalleryView.h
+    src/GalleryView.cpp
     src/SheetWidget.h
     src/SheetWidget.cpp
     resources/resources.qrc
@@ -143,7 +158,14 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         -Wall
         -Wextra
         -Wpedantic
+        $<$<CONFIG:Release>:-O3>
     )
+endif()
+
+check_ipo_supported(RESULT FOLIO_IPO_SUPPORTED OUTPUT FOLIO_IPO_ERROR)
+if(FOLIO_IPO_SUPPORTED)
+    set_property(TARGET folio PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
+    message(STATUS "LTO (IPO) enabled for Release builds")
 endif()
 
 # ---------------------------------------------------------------------------
@@ -176,7 +198,7 @@ set(CPACK_GENERATOR "RPM")
 set(CPACK_RPM_PACKAGE_RELEASE "1")
 set(CPACK_RPM_PACKAGE_LICENSE "MIT")
 set(CPACK_RPM_PACKAGE_GROUP "Applications/Productivity")
-set(CPACK_RPM_PACKAGE_REQUIRES "qt6-qtbase-gui, qt6-qtsvg, sqlite-libs")
+set(CPACK_RPM_PACKAGE_REQUIRES "qt6-qtbase-gui, qt6-qtsvg, qt6-qtwayland, sqlite-libs")
 set(CPACK_RPM_EXCLUDE_FROM_AUTO_FILELIST_ADDITION
     /usr/share/applications
     /usr/share/icons

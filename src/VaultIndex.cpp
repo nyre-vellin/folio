@@ -1,5 +1,6 @@
 #include "VaultIndex.h"
 
+#include "PageMetadata.h"
 #include "SheetIO.h"
 
 #include <sqlite3.h>
@@ -95,7 +96,8 @@ bool isPathInHiddenDirectory(const QString& relPath)
 {
     const QStringList parts = relPath.split(QLatin1Char('/'), Qt::SkipEmptyParts);
     for (qsizetype i = 0; i + 1 < parts.size(); ++i) {
-        if (parts.at(i).startsWith(QLatin1Char('.'))) {
+        if (parts.at(i).startsWith(QLatin1Char('.'))
+            || parts.at(i) == QStringLiteral("_trash")) {
             return true;
         }
     }
@@ -152,9 +154,37 @@ QString stripKnownExtension(QString path)
 struct DiskNoteRecord {
     QString relPath;
     QString title;
+    QString displayTitle;
+    QString icon;
+    bool favorite{false};
     qint64 mtimeMs{0};
     QString content;
 };
+
+void extractNoteMetadataFields(const QFileInfo& info,
+                               const QString& title,
+                               const QString& content,
+                               QString& outDisplayTitle,
+                               QString& outIcon,
+                               bool& outFavorite)
+{
+    outDisplayTitle = title;
+    outIcon.clear();
+    outFavorite = false;
+
+    if (!info.fileName().endsWith(QStringLiteral(".md"), Qt::CaseInsensitive)) {
+        return;
+    }
+
+    PageMetadata meta;
+    QString ignoredBody;
+    PageMetadataIO::parseDocument(content, meta, ignoredBody);
+    if (!meta.title.trimmed().isEmpty()) {
+        outDisplayTitle = meta.title.trimmed();
+    }
+    outIcon = meta.icon.trimmed();
+    outFavorite = meta.favorite;
+}
 
 } // namespace
 
@@ -296,6 +326,9 @@ bool VaultIndex::initializeSchemaLocked()
             id INTEGER PRIMARY KEY,
             rel_path TEXT UNIQUE NOT NULL,
             title TEXT NOT NULL,
+            display_title TEXT NOT NULL DEFAULT '',
+            icon TEXT NOT NULL DEFAULT '',
+            favorite INTEGER NOT NULL DEFAULT 0,
             mtime INTEGER NOT NULL
         );
 
@@ -322,11 +355,27 @@ bool VaultIndex::initializeSchemaLocked()
             ON links(source_path);
     )sql";
 
-    return execSql(m_db, kSchemaSql);
+    if (!execSql(m_db, kSchemaSql)) {
+        return false;
+    }
+
+    // Safe idempotent migration for caches created by v0.2–v0.5.
+    const bool addedDisplay = execSql(m_db, "ALTER TABLE notes ADD COLUMN display_title TEXT NOT NULL DEFAULT '';");
+    const bool addedIcon = execSql(m_db, "ALTER TABLE notes ADD COLUMN icon TEXT NOT NULL DEFAULT '';");
+    const bool addedFav = execSql(m_db, "ALTER TABLE notes ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0;");
+    if (addedDisplay || addedIcon || addedFav) {
+        // Force a one-time metadata backfill on next background scan.
+        execSql(m_db, "UPDATE notes SET mtime = 0;");
+    }
+    execSql(m_db, "CREATE INDEX IF NOT EXISTS idx_notes_favorite ON notes(favorite) WHERE favorite = 1;");
+    return true;
 }
 
 bool VaultIndex::upsertFileLocked(const QString& relPath,
                                   const QString& title,
+                                  const QString& displayTitle,
+                                  const QString& icon,
+                                  bool favorite,
                                   qint64 mtimeMs,
                                   const QString& content)
 {
@@ -338,13 +387,19 @@ bool VaultIndex::upsertFileLocked(const QString& relPath,
         SqliteStmt stmt;
         if (!stmt.prepare(
                 m_db,
-                "INSERT INTO notes(rel_path, title, mtime) VALUES(?1, ?2, ?3) "
-                "ON CONFLICT(rel_path) DO UPDATE SET title=excluded.title, mtime=excluded.mtime;")) {
+                "INSERT INTO notes(rel_path, title, display_title, icon, favorite, mtime) "
+                "VALUES(?1, ?2, ?3, ?4, ?5, ?6) "
+                "ON CONFLICT(rel_path) DO UPDATE SET "
+                "title=excluded.title, display_title=excluded.display_title, "
+                "icon=excluded.icon, favorite=excluded.favorite, mtime=excluded.mtime;")) {
             return false;
         }
         stmt.bindText(1, relPath);
         stmt.bindText(2, title);
-        stmt.bindInt64(3, mtimeMs);
+        stmt.bindText(3, displayTitle);
+        stmt.bindText(4, icon);
+        stmt.bindInt(5, favorite ? 1 : 0);
+        stmt.bindInt64(6, mtimeMs);
         if (sqlite3_step(stmt.handle) != SQLITE_DONE) {
             return false;
         }
@@ -464,6 +519,10 @@ void VaultIndex::indexSingleFile(const QString& absFilePath)
     }
 
     const QString title = indexedTitleForFile(info);
+    QString displayTitle;
+    QString icon;
+    bool favorite = false;
+    extractNoteMetadataFields(info, title, content, displayTitle, icon, favorite);
     const qint64 mtimeMs = info.lastModified().toMSecsSinceEpoch();
 
     bool changed = false;
@@ -471,7 +530,7 @@ void VaultIndex::indexSingleFile(const QString& absFilePath)
         std::lock_guard<std::mutex> lock(m_mutex);
         if (m_db && m_vaultPath == currentVault) {
             if (execSql(m_db, "BEGIN IMMEDIATE;")) {
-                if (upsertFileLocked(relPath, title, mtimeMs, content)) {
+                if (upsertFileLocked(relPath, title, displayTitle, icon, favorite, mtimeMs, content)) {
                     changed = execSql(m_db, "COMMIT;");
                 } else {
                     execSql(m_db, "ROLLBACK;");
@@ -677,6 +736,7 @@ void VaultIndex::runIncrementalScanAsync()
             DiskNoteRecord rec;
             rec.relPath = relPath;
             rec.title = indexedTitleForFile(info);
+            extractNoteMetadataFields(info, rec.title, content, rec.displayTitle, rec.icon, rec.favorite);
             rec.mtimeMs = mtimeMs;
             rec.content = std::move(content);
             toUpsert.append(std::move(rec));
@@ -708,7 +768,13 @@ void VaultIndex::runIncrementalScanAsync()
                     }
                     if (ok) {
                         for (const DiskNoteRecord& rec : toUpsert) {
-                            if (!upsertFileLocked(rec.relPath, rec.title, rec.mtimeMs, rec.content)) {
+                            if (!upsertFileLocked(rec.relPath,
+                                                  rec.title,
+                                                  rec.displayTitle,
+                                                  rec.icon,
+                                                  rec.favorite,
+                                                  rec.mtimeMs,
+                                                  rec.content)) {
                                 ok = false;
                                 break;
                             }
@@ -763,13 +829,17 @@ QVector<VaultIndex::SearchResult> VaultIndex::search(const QString& query, int l
     // Empty query: show most recently modified notes and spreadsheets.
     if (trimmed.isEmpty()) {
         SqliteStmt stmt;
-        if (stmt.prepare(m_db, "SELECT rel_path, title FROM notes ORDER BY mtime DESC LIMIT ?1;")) {
+        if (stmt.prepare(
+                m_db,
+                "SELECT rel_path, CASE WHEN display_title != '' THEN display_title ELSE title END, icon "
+                "FROM notes ORDER BY mtime DESC LIMIT ?1;")) {
             stmt.bindInt(1, limit);
             while (sqlite3_step(stmt.handle) == SQLITE_ROW) {
                 SearchResult r;
                 r.relPath = stmt.columnText(0);
                 r.absPath = vaultDir.filePath(r.relPath);
                 r.title = stmt.columnText(1);
+                r.icon = stmt.columnText(2);
                 r.isTitleMatch = true;
                 results.append(std::move(r));
             }
@@ -785,9 +855,12 @@ QVector<VaultIndex::SearchResult> VaultIndex::search(const QString& query, int l
         SqliteStmt stmt;
         if (stmt.prepare(
                 m_db,
-                "SELECT rel_path, title FROM notes "
+                "SELECT rel_path, CASE WHEN display_title != '' THEN display_title ELSE title END, icon "
+                "FROM notes "
                 "WHERE title LIKE ?1 ESCAPE '\\' COLLATE NOCASE "
-                "ORDER BY (LOWER(title) = LOWER(?2)) DESC, LENGTH(title) ASC, mtime DESC "
+                "   OR display_title LIKE ?1 ESCAPE '\\' COLLATE NOCASE "
+                "ORDER BY (LOWER(title) = LOWER(?2) OR LOWER(display_title) = LOWER(?2)) DESC, "
+                "         LENGTH(title) ASC, mtime DESC "
                 "LIMIT ?3;")) {
             stmt.bindText(1, escapedLike + QLatin1Char('%'));
             stmt.bindText(2, trimmed);
@@ -802,6 +875,7 @@ QVector<VaultIndex::SearchResult> VaultIndex::search(const QString& query, int l
                 r.relPath = rel;
                 r.absPath = vaultDir.filePath(rel);
                 r.title = stmt.columnText(1);
+                r.icon = stmt.columnText(2);
                 r.isTitleMatch = true;
                 results.append(std::move(r));
             }
@@ -813,8 +887,10 @@ QVector<VaultIndex::SearchResult> VaultIndex::search(const QString& query, int l
         SqliteStmt stmt;
         if (stmt.prepare(
                 m_db,
-                "SELECT rel_path, title FROM notes "
+                "SELECT rel_path, CASE WHEN display_title != '' THEN display_title ELSE title END, icon "
+                "FROM notes "
                 "WHERE title LIKE ?1 ESCAPE '\\' COLLATE NOCASE "
+                "   OR display_title LIKE ?1 ESCAPE '\\' COLLATE NOCASE "
                 "ORDER BY LENGTH(title) ASC, mtime DESC "
                 "LIMIT ?2;")) {
             stmt.bindText(1, QLatin1Char('%') + escapedLike + QLatin1Char('%'));
@@ -829,6 +905,7 @@ QVector<VaultIndex::SearchResult> VaultIndex::search(const QString& query, int l
                 r.relPath = rel;
                 r.absPath = vaultDir.filePath(rel);
                 r.title = stmt.columnText(1);
+                r.icon = stmt.columnText(2);
                 r.isTitleMatch = true;
                 results.append(std::move(r));
             }
@@ -842,7 +919,9 @@ QVector<VaultIndex::SearchResult> VaultIndex::search(const QString& query, int l
             SqliteStmt stmt;
             if (stmt.prepare(
                     m_db,
-                    "SELECT f.rel_path, n.title, "
+                    "SELECT f.rel_path, "
+                    "       CASE WHEN n.display_title != '' THEN n.display_title ELSE n.title END, "
+                    "       n.icon, "
                     "       snippet(notes_fts, 2, '', '', '…', 14) "
                     "FROM notes_fts f "
                     "JOIN notes n ON n.rel_path = f.rel_path "
@@ -858,11 +937,12 @@ QVector<VaultIndex::SearchResult> VaultIndex::search(const QString& query, int l
                     }
                     seenPaths.insert(rel);
 
-                    QString snippet = stmt.columnText(2).simplified();
+                    QString snippet = stmt.columnText(3).simplified();
                     SearchResult r;
                     r.relPath = rel;
                     r.absPath = vaultDir.filePath(rel);
                     r.title = stmt.columnText(1);
+                    r.icon = stmt.columnText(2);
                     r.snippet = snippet;
                     r.isTitleMatch = false;
                     results.append(std::move(r));
@@ -872,6 +952,62 @@ QVector<VaultIndex::SearchResult> VaultIndex::search(const QString& query, int l
     }
 
     return results;
+}
+
+QVector<VaultIndex::PageSummary> VaultIndex::favoriteNotes() const
+{
+    QVector<PageSummary> items;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_db || m_vaultPath.isEmpty()) {
+        return items;
+    }
+
+    const QDir vaultDir(m_vaultPath);
+    SqliteStmt stmt;
+    if (stmt.prepare(
+            m_db,
+            "SELECT rel_path, CASE WHEN display_title != '' THEN display_title ELSE title END, icon "
+            "FROM notes "
+            "WHERE favorite = 1 "
+            "ORDER BY CASE WHEN display_title != '' THEN display_title ELSE title END COLLATE NOCASE ASC;")) {
+        while (sqlite3_step(stmt.handle) == SQLITE_ROW) {
+            PageSummary s;
+            s.relPath = stmt.columnText(0);
+            s.absPath = vaultDir.filePath(s.relPath);
+            s.displayTitle = stmt.columnText(1);
+            s.icon = stmt.columnText(2);
+            s.favorite = true;
+            items.append(std::move(s));
+        }
+    }
+    return items;
+}
+
+QHash<QString, VaultIndex::PageSummary> VaultIndex::pageSummariesByAbsPath() const
+{
+    QHash<QString, PageSummary> map;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_db || m_vaultPath.isEmpty()) {
+        return map;
+    }
+
+    const QDir vaultDir(m_vaultPath);
+    SqliteStmt stmt;
+    if (stmt.prepare(
+            m_db,
+            "SELECT rel_path, CASE WHEN display_title != '' THEN display_title ELSE title END, icon, favorite "
+            "FROM notes;")) {
+        while (sqlite3_step(stmt.handle) == SQLITE_ROW) {
+            PageSummary s;
+            s.relPath = stmt.columnText(0);
+            s.absPath = vaultDir.filePath(s.relPath);
+            s.displayTitle = stmt.columnText(1);
+            s.icon = stmt.columnText(2);
+            s.favorite = (sqlite3_column_int(stmt.handle, 3) != 0);
+            map.insert(s.absPath, std::move(s));
+        }
+    }
+    return map;
 }
 
 bool VaultIndex::hasExactTitleMatch(const QString& title) const
