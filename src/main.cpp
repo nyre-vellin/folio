@@ -4,6 +4,7 @@
 #include <QCommandLineParser>
 #include <QFileInfo>
 #include <QGuiApplication>
+#include <QIcon>
 
 int main(int argc, char* argv[])
 {
@@ -12,8 +13,9 @@ int main(int argc, char* argv[])
     QCoreApplication::setOrganizationName(QStringLiteral("FolioPKM"));
     QCoreApplication::setOrganizationDomain(QStringLiteral("foliopkm.local"));
     QCoreApplication::setApplicationName(QStringLiteral("Folio"));
-    QCoreApplication::setApplicationVersion(QStringLiteral("0.3.0"));
+    QCoreApplication::setApplicationVersion(QStringLiteral("0.4.0"));
     QGuiApplication::setDesktopFileName(QStringLiteral("folio"));
+    QApplication::setWindowIcon(QIcon(QStringLiteral(":/icons/app_icon.svg")));
 
     QCommandLineParser parser;
     parser.setApplicationDescription(
@@ -38,6 +40,8 @@ int main(int argc, char* argv[])
                 window.openNotePath(targetInfo.canonicalFilePath());
             }
         }
+    } else {
+        window.restoreLastSessionIfIdle();
     }
 
     window.show();

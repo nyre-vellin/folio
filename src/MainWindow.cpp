@@ -1,6 +1,7 @@
 #include "MainWindow.h"
 
 #include "BacklinksPanel.h"
+#include "FindReplaceBar.h"
 #include "MarkdownHighlighter.h"
 #include "QuickSwitcherDialog.h"
 #include "SheetIO.h"
@@ -10,14 +11,18 @@
 #include "VaultSidebar.h"
 
 #include <QAction>
+#include <QApplication>
 #include <QCloseEvent>
 #include <QDir>
 #include <QEvent>
 #include <QFile>
 #include <QFileInfo>
+#include <QFont>
+#include <QFontMetricsF>
 #include <QIcon>
 #include <QKeySequence>
 #include <QLabel>
+#include <QLineEdit>
 #include <QMenu>
 #include <QMenuBar>
 #include <QMessageBox>
@@ -36,6 +41,7 @@
 #include <QTimer>
 #include <QToolBar>
 #include <QUrl>
+#include <QVBoxLayout>
 #include <QWidget>
 
 #include <algorithm>
@@ -44,6 +50,9 @@
 namespace {
 constexpr auto kSettingsGeometryKey = "window/geometry";
 constexpr auto kSettingsMainSplitterKey = "window/mainSplitter";
+constexpr auto kSettingsEditorZoomKey = "editor/zoomDelta";
+constexpr auto kSettingsLastActiveFileKey = "session/lastActiveFile";
+constexpr int kEditorTabSpaces = 4;
 
 bool isValidFileName(const QString& name)
 {
@@ -51,6 +60,27 @@ bool isValidFileName(const QString& name)
         return false;
     }
     return !name.contains(QLatin1Char('/')) && !name.contains(QLatin1Char('\\'));
+}
+
+int countWords(const QString& text)
+{
+    int words = 0;
+    bool inWord = false;
+    for (const QChar ch : text) {
+        if (ch.isSpace()) {
+            inWord = false;
+        } else if (!inWord) {
+            inWord = true;
+            ++words;
+        }
+    }
+    return words;
+}
+
+bool isSupportedDocumentFile(const QString& filePath)
+{
+    return filePath.endsWith(QStringLiteral(".md"), Qt::CaseInsensitive)
+        || SheetIO::isSheetFile(filePath);
 }
 } // namespace
 
@@ -71,6 +101,11 @@ MainWindow::MainWindow(QWidget* parent)
     m_previewDebounceTimer->setSingleShot(true);
     m_previewDebounceTimer->setInterval(kPreviewDebounceMs);
     connect(m_previewDebounceTimer, &QTimer::timeout, this, &MainWindow::renderPreviewNow);
+
+    m_wordCountTimer = new QTimer(this);
+    m_wordCountTimer->setSingleShot(true);
+    m_wordCountTimer->setInterval(kWordCountDebounceMs);
+    connect(m_wordCountTimer, &QTimer::timeout, this, &MainWindow::updateMarkdownStatsNow);
 
     restoreWindowState();
     m_sidebar->restoreLastVault();
@@ -100,19 +135,38 @@ void MainWindow::setupCentralWorkspace()
     m_editorPreviewSplitter = new QSplitter(Qt::Horizontal, m_workspaceStack);
     m_editorPreviewSplitter->setChildrenCollapsible(false);
 
-    m_editor = new MarkdownEditor(m_editorPreviewSplitter);
+    auto* editorContainer = new QWidget(m_editorPreviewSplitter);
+    auto* editorLayout = new QVBoxLayout(editorContainer);
+    editorLayout->setContentsMargins(0, 0, 0, 0);
+    editorLayout->setSpacing(0);
+
+    m_editor = new MarkdownEditor(editorContainer);
     m_editor->setReadOnly(true);
+    m_editorBasePointSize = m_editor->font().pointSizeF() > 0.0 ? m_editor->font().pointSizeF() : 11.0;
     connect(m_editor, &QPlainTextEdit::textChanged, this, &MainWindow::onEditorTextChanged);
     connect(m_editor->document(),
             &QTextDocument::modificationChanged,
             this,
             &MainWindow::onDocumentModificationChanged);
+    connect(m_editor, &QPlainTextEdit::undoAvailable, this, [this](bool available) {
+        m_editorCanUndo = available;
+        updateActionStates();
+    });
+    connect(m_editor, &QPlainTextEdit::redoAvailable, this, [this](bool available) {
+        m_editorCanRedo = available;
+        updateActionStates();
+    });
     connect(m_editor, &QPlainTextEdit::cursorPositionChanged, this, &MainWindow::onCursorPositionChanged);
     connect(m_editor->verticalScrollBar(),
             &QScrollBar::valueChanged,
             this,
             &MainWindow::syncPreviewScroll);
     connect(m_editor, &MarkdownEditor::wikilinkActivated, this, &MainWindow::openOrCreateWikilink);
+
+    m_findReplaceBar = new FindReplaceBar(m_editor, editorContainer);
+
+    editorLayout->addWidget(m_editor, 1);
+    editorLayout->addWidget(m_findReplaceBar, 0);
 
     m_preview = new QTextBrowser(m_editorPreviewSplitter);
     m_preview->setFrameShape(QFrame::NoFrame);
@@ -122,7 +176,7 @@ void MainWindow::setupCentralWorkspace()
     m_preview->hide();
     connect(m_preview, &QTextBrowser::anchorClicked, this, &MainWindow::onPreviewAnchorClicked);
 
-    m_editorPreviewSplitter->addWidget(m_editor);
+    m_editorPreviewSplitter->addWidget(editorContainer);
     m_editorPreviewSplitter->addWidget(m_preview);
     m_editorPreviewSplitter->setStretchFactor(0, 1);
     m_editorPreviewSplitter->setStretchFactor(1, 1);
@@ -132,6 +186,8 @@ void MainWindow::setupCentralWorkspace()
     connect(m_sheetWidget, &SheetWidget::wikilinkActivated, this, &MainWindow::openOrCreateWikilink);
     connect(m_sheetWidget, &SheetWidget::activeCellChanged, this, &MainWindow::onSheetActiveCellChanged);
     connect(m_sheetWidget, &SheetWidget::fileReloadedFromDisk, this, &MainWindow::onSheetReloadedFromDisk);
+    connect(m_sheetWidget, &SheetWidget::viewModeChanged, this, &MainWindow::onSheetViewModeChanged);
+    connect(m_sheetWidget, &SheetWidget::undoAvailabilityChanged, this, &MainWindow::updateActionStates);
 
     m_workspaceStack->addWidget(m_editorPreviewSplitter); // index 0
     m_workspaceStack->addWidget(m_sheetWidget);           // index 1
@@ -174,6 +230,24 @@ void MainWindow::setupActionsAndToolbar()
     m_openVaultAction->setStatusTip(tr("Choose a local folder as your knowledge vault"));
     connect(m_openVaultAction, &QAction::triggered, m_sidebar, &VaultSidebar::openVaultDialog);
 
+    m_navBackAction = new QAction(
+        iconWithFallback(QStringLiteral("go-previous"), QStyle::SP_ArrowBack),
+        tr("Back"),
+        this);
+    m_navBackAction->setShortcut(QKeySequence(Qt::ALT | Qt::Key_Left));
+    m_navBackAction->setShortcutContext(Qt::WindowShortcut);
+    m_navBackAction->setStatusTip(tr("Navigate back to the previously visited document (Alt+Left)"));
+    connect(m_navBackAction, &QAction::triggered, this, &MainWindow::navigateBack);
+
+    m_navForwardAction = new QAction(
+        iconWithFallback(QStringLiteral("go-next"), QStyle::SP_ArrowForward),
+        tr("Forward"),
+        this);
+    m_navForwardAction->setShortcut(QKeySequence(Qt::ALT | Qt::Key_Right));
+    m_navForwardAction->setShortcutContext(Qt::WindowShortcut);
+    m_navForwardAction->setStatusTip(tr("Navigate forward in document history (Alt+Right)"));
+    connect(m_navForwardAction, &QAction::triggered, this, &MainWindow::navigateForward);
+
     m_newNoteAction = new QAction(
         iconWithFallback(QStringLiteral("document-new"), QStyle::SP_FileIcon),
         tr("New Note"),
@@ -215,6 +289,45 @@ void MainWindow::setupActionsAndToolbar()
     m_saveAction->setStatusTip(tr("Save the active note or spreadsheet to disk (Ctrl+S)"));
     connect(m_saveAction, &QAction::triggered, this, &MainWindow::saveCurrentFile);
 
+    m_undoAction = new QAction(
+        iconWithFallback(QStringLiteral("edit-undo"), QStyle::SP_ArrowBack),
+        tr("&Undo"),
+        this);
+    m_undoAction->setShortcut(QKeySequence::Undo);
+    m_undoAction->setShortcutContext(Qt::WindowShortcut);
+    m_undoAction->setStatusTip(tr("Undo the last edit in the active note or sheet (Ctrl+Z)"));
+    connect(m_undoAction, &QAction::triggered, this, &MainWindow::triggerUndo);
+
+    m_redoAction = new QAction(
+        iconWithFallback(QStringLiteral("edit-redo"), QStyle::SP_ArrowForward),
+        tr("&Redo"),
+        this);
+    m_redoAction->setShortcuts({
+        QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_Z),
+        QKeySequence(Qt::CTRL | Qt::Key_Y),
+    });
+    m_redoAction->setShortcutContext(Qt::WindowShortcut);
+    m_redoAction->setStatusTip(tr("Redo the previously undone edit (Ctrl+Shift+Z / Ctrl+Y)"));
+    connect(m_redoAction, &QAction::triggered, this, &MainWindow::triggerRedo);
+
+    m_findAction = new QAction(
+        iconWithFallback(QStringLiteral("edit-find"), QStyle::SP_FileDialogContentsView),
+        tr("&Find…"),
+        this);
+    m_findAction->setShortcut(QKeySequence::Find);
+    m_findAction->setShortcutContext(Qt::WindowShortcut);
+    m_findAction->setStatusTip(tr("Find text inside the active Markdown note (Ctrl+F)"));
+    connect(m_findAction, &QAction::triggered, this, &MainWindow::openFindBar);
+
+    m_replaceAction = new QAction(
+        iconWithFallback(QStringLiteral("edit-find-replace"), QStyle::SP_FileDialogContentsView),
+        tr("Find && &Replace…"),
+        this);
+    m_replaceAction->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_H));
+    m_replaceAction->setShortcutContext(Qt::WindowShortcut);
+    m_replaceAction->setStatusTip(tr("Find and replace text inside the active Markdown note (Ctrl+H)"));
+    connect(m_replaceAction, &QAction::triggered, this, &MainWindow::openReplaceBar);
+
     m_quickSwitcherAction = new QAction(
         iconWithFallback(QStringLiteral("system-search"), QStyle::SP_FileDialogContentsView),
         tr("Search"),
@@ -234,6 +347,17 @@ void MainWindow::setupActionsAndToolbar()
     m_previewAction->setStatusTip(tr("Toggle side-by-side Markdown preview (Ctrl+Shift+P)"));
     connect(m_previewAction, &QAction::toggled, this, &MainWindow::onPreviewToggled);
 
+    m_toggleBoardAction = new QAction(
+        iconWithFallback(QStringLiteral("view-grid"), QStyle::SP_FileDialogDetailedView),
+        tr("Kanban Board View"),
+        this);
+    m_toggleBoardAction->setCheckable(true);
+    m_toggleBoardAction->setChecked(false);
+    m_toggleBoardAction->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_K));
+    m_toggleBoardAction->setShortcutContext(Qt::WindowShortcut);
+    m_toggleBoardAction->setStatusTip(tr("Toggle Table / Kanban Board view for the active sheet (Ctrl+Shift+K)"));
+    connect(m_toggleBoardAction, &QAction::toggled, this, &MainWindow::onBoardViewToggled);
+
     m_backlinksAction = new QAction(
         iconWithFallback(QStringLiteral("insert-link"), QStyle::SP_ArrowBack),
         tr("Backlinks"),
@@ -244,12 +368,36 @@ void MainWindow::setupActionsAndToolbar()
     m_backlinksAction->setStatusTip(tr("Toggle incoming backlinks panel (Ctrl+Shift+B)"));
     connect(m_backlinksAction, &QAction::toggled, this, &MainWindow::onBacklinksToggled);
 
+    m_zoomInAction = new QAction(tr("Zoom &In"), this);
+    m_zoomInAction->setShortcuts({
+        QKeySequence(Qt::CTRL | Qt::Key_Equal),
+        QKeySequence(Qt::CTRL | Qt::Key_Plus),
+    });
+    m_zoomInAction->setShortcutContext(Qt::WindowShortcut);
+    m_zoomInAction->setStatusTip(tr("Increase Markdown editor font size (Ctrl+=)"));
+    connect(m_zoomInAction, &QAction::triggered, this, &MainWindow::zoomInEditor);
+
+    m_zoomOutAction = new QAction(tr("Zoom &Out"), this);
+    m_zoomOutAction->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_Minus));
+    m_zoomOutAction->setShortcutContext(Qt::WindowShortcut);
+    m_zoomOutAction->setStatusTip(tr("Decrease Markdown editor font size (Ctrl+-)"));
+    connect(m_zoomOutAction, &QAction::triggered, this, &MainWindow::zoomOutEditor);
+
+    m_zoomResetAction = new QAction(tr("&Reset Zoom"), this);
+    m_zoomResetAction->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_0));
+    m_zoomResetAction->setShortcutContext(Qt::WindowShortcut);
+    m_zoomResetAction->setStatusTip(tr("Reset Markdown editor font size to default (Ctrl+0)"));
+    connect(m_zoomResetAction, &QAction::triggered, this, &MainWindow::resetEditorZoom);
+
     auto* toolbar = addToolBar(tr("Vault Toolbar"));
     toolbar->setObjectName(QStringLiteral("MainToolBar"));
     toolbar->setMovable(false);
     toolbar->setFloatable(false);
     toolbar->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
 
+    toolbar->addAction(m_navBackAction);
+    toolbar->addAction(m_navForwardAction);
+    toolbar->addSeparator();
     toolbar->addAction(m_openVaultAction);
     toolbar->addSeparator();
     toolbar->addAction(m_newNoteAction);
@@ -281,12 +429,27 @@ void MainWindow::setupActionsAndToolbar()
     QAction* quitAction = fileMenu->addAction(tr("&Quit"), this, &QWidget::close);
     quitAction->setShortcut(QKeySequence::Quit);
 
+    QMenu* editMenu = menuBar()->addMenu(tr("&Edit"));
+    editMenu->addAction(m_undoAction);
+    editMenu->addAction(m_redoAction);
+    editMenu->addSeparator();
+    editMenu->addAction(m_findAction);
+    editMenu->addAction(m_replaceAction);
+
     QMenu* searchMenu = menuBar()->addMenu(tr("&Search"));
     searchMenu->addAction(m_quickSwitcherAction);
 
     QMenu* viewMenu = menuBar()->addMenu(tr("&View"));
+    viewMenu->addAction(m_navBackAction);
+    viewMenu->addAction(m_navForwardAction);
+    viewMenu->addSeparator();
     viewMenu->addAction(m_previewAction);
+    viewMenu->addAction(m_toggleBoardAction);
     viewMenu->addAction(m_backlinksAction);
+    viewMenu->addSeparator();
+    viewMenu->addAction(m_zoomInAction);
+    viewMenu->addAction(m_zoomOutAction);
+    viewMenu->addAction(m_zoomResetAction);
 }
 
 void MainWindow::setupStatusBar()
@@ -301,6 +464,26 @@ void MainWindow::setupStatusBar()
 void MainWindow::openVaultPath(const QString& vaultPath)
 {
     m_sidebar->setVaultPath(vaultPath);
+}
+
+void MainWindow::restoreLastSessionIfIdle()
+{
+    if (!m_currentFilePath.isEmpty()) {
+        return;
+    }
+
+    QSettings settings;
+    const QString lastFile = settings.value(QString::fromLatin1(kSettingsLastActiveFileKey)).toString();
+    if (lastFile.isEmpty()) {
+        return;
+    }
+
+    const QFileInfo info(lastFile);
+    if (!info.exists() || !info.isFile() || !isSupportedDocumentFile(info.fileName())) {
+        return;
+    }
+
+    openNotePath(info.canonicalFilePath());
 }
 
 void MainWindow::openNotePath(const QString& filePath)
@@ -334,6 +517,9 @@ void MainWindow::openNotePath(const QString& filePath)
     if (SheetIO::isSheetFile(canonicalPath)) {
         m_isLoadingFile = true;
         m_previewDebounceTimer->stop();
+        m_wordCountTimer->stop();
+        m_findReplaceBar->closeBar();
+
         QString err;
         const bool loaded = m_sheetWidget->loadFile(canonicalPath, &err);
         m_isLoadingFile = false;
@@ -361,6 +547,14 @@ void MainWindow::openNotePath(const QString& filePath)
             m_pathStatusLabel->setText(m_currentFilePath);
         }
 
+        {
+            const QSignalBlocker boardBlocker(m_toggleBoardAction);
+            m_toggleBoardAction->setChecked(m_sheetWidget->isBoardViewActive());
+        }
+
+        recordNavigation(m_currentFilePath);
+        QSettings().setValue(QString::fromLatin1(kSettingsLastActiveFileKey), m_currentFilePath);
+
         m_cursorStatusLabel->setText(m_sheetWidget->activeCellSummary());
         updateActionStates();
         updateWindowTitle();
@@ -383,6 +577,8 @@ void MainWindow::openNotePath(const QString& filePath)
 
     m_isLoadingFile = true;
     m_previewDebounceTimer->stop();
+    m_wordCountTimer->stop();
+    m_findReplaceBar->closeBar();
     if (m_activeKind == ActiveDocumentKind::Sheet) {
         m_sheetWidget->clear();
     }
@@ -392,6 +588,8 @@ void MainWindow::openNotePath(const QString& filePath)
         m_editor->setPlainText(content);
         m_editor->document()->setModified(false);
     }
+    m_editorCanUndo = false;
+    m_editorCanRedo = false;
     m_isLoadingFile = false;
 
     m_currentFilePath = canonicalPath;
@@ -406,9 +604,20 @@ void MainWindow::openNotePath(const QString& filePath)
         m_pathStatusLabel->setText(m_currentFilePath);
     }
 
+    {
+        const QSignalBlocker boardBlocker(m_toggleBoardAction);
+        m_toggleBoardAction->setChecked(false);
+    }
+
+    recordNavigation(m_currentFilePath);
+    QSettings().setValue(QString::fromLatin1(kSettingsLastActiveFileKey), m_currentFilePath);
+
+    m_cachedWordCount = countWords(content);
+    m_cachedCharCount = static_cast<int>(content.size());
+
     updateActionStates();
     updateWindowTitle();
-    onCursorPositionChanged();
+    updateMarkdownStatusLabel();
 
     // Only parse Markdown if the preview pane is currently enabled.
     if (m_previewAction->isChecked()) {
@@ -471,6 +680,8 @@ void MainWindow::onEditorTextChanged()
         return;
     }
 
+    m_wordCountTimer->start();
+
     // Zero idle overhead: do not schedule or parse Markdown while preview is hidden.
     if (!m_preview->isVisible()) {
         return;
@@ -504,10 +715,7 @@ void MainWindow::onCursorPositionChanged()
     if (m_activeKind == ActiveDocumentKind::Sheet) {
         return;
     }
-    const QTextCursor cursor = m_editor->textCursor();
-    const int line = cursor.blockNumber() + 1;
-    const int col = cursor.positionInBlock() + 1;
-    m_cursorStatusLabel->setText(QStringLiteral("Ln %1, Col %2").arg(line).arg(col));
+    updateMarkdownStatusLabel();
 }
 
 void MainWindow::onSheetActiveCellChanged(const QString& summary)
@@ -525,6 +733,12 @@ void MainWindow::onSheetReloadedFromDisk(const QString& filePath)
     updateWindowTitle();
     refreshBacklinksIfVisible();
     statusBar()->showMessage(tr("Reloaded %1 from disk").arg(QFileInfo(filePath).fileName()), 3000);
+}
+
+void MainWindow::onSheetViewModeChanged(bool boardActive)
+{
+    const QSignalBlocker blocker(m_toggleBoardAction);
+    m_toggleBoardAction->setChecked(boardActive);
 }
 
 void MainWindow::onPreviewToggled(bool visible)
@@ -576,6 +790,14 @@ void MainWindow::onBacklinksDockVisibilityChanged(bool visible)
     }
 }
 
+void MainWindow::onBoardViewToggled(bool boardActive)
+{
+    if (m_activeKind != ActiveDocumentKind::Sheet) {
+        return;
+    }
+    m_sheetWidget->setBoardViewActive(boardActive);
+}
+
 void MainWindow::renderPreviewNow()
 {
     if (m_activeKind != ActiveDocumentKind::Markdown) {
@@ -584,6 +806,36 @@ void MainWindow::renderPreviewNow()
     const QString html = m_renderer.renderHtml(m_editor->toPlainText(), m_preview->palette());
     m_preview->setHtml(html);
     syncPreviewScroll();
+}
+
+void MainWindow::updateMarkdownStatsNow()
+{
+    if (m_activeKind != ActiveDocumentKind::Markdown) {
+        return;
+    }
+    const QString text = m_editor->toPlainText();
+    m_cachedWordCount = countWords(text);
+    m_cachedCharCount = static_cast<int>(text.size());
+    updateMarkdownStatusLabel();
+}
+
+void MainWindow::updateMarkdownStatusLabel()
+{
+    const QTextCursor cursor = m_editor->textCursor();
+    const int line = cursor.blockNumber() + 1;
+    const int col = cursor.positionInBlock() + 1;
+
+    if (m_activeKind != ActiveDocumentKind::Markdown) {
+        m_cursorStatusLabel->setText(QStringLiteral("Ln %1, Col %2").arg(line).arg(col));
+        return;
+    }
+
+    m_cursorStatusLabel->setText(
+        QStringLiteral("%1 words · %2 chars · Ln %3, Col %4")
+            .arg(m_cachedWordCount)
+            .arg(m_cachedCharCount)
+            .arg(line)
+            .arg(col));
 }
 
 void MainWindow::syncPreviewScroll()
@@ -639,8 +891,7 @@ void MainWindow::onPreviewAnchorClicked(const QUrl& url)
         }
 
         const QFileInfo targetInfo(candidatePath);
-        const bool supportedFile = targetInfo.fileName().endsWith(QStringLiteral(".md"), Qt::CaseInsensitive)
-            || SheetIO::isSheetFile(targetInfo.fileName());
+        const bool supportedFile = isSupportedDocumentFile(targetInfo.fileName());
 
         if (targetInfo.exists() && targetInfo.isFile() && supportedFile) {
             const QString canonicalTarget = targetInfo.canonicalFilePath();
@@ -744,6 +995,163 @@ void MainWindow::openQuickSwitcher()
     case QuickSwitcherDialog::Action::None:
         break;
     }
+}
+
+void MainWindow::openFindBar()
+{
+    if (m_activeKind != ActiveDocumentKind::Markdown) {
+        return;
+    }
+    m_findReplaceBar->showFind();
+}
+
+void MainWindow::openReplaceBar()
+{
+    if (m_activeKind != ActiveDocumentKind::Markdown) {
+        return;
+    }
+    m_findReplaceBar->showReplace();
+}
+
+void MainWindow::triggerUndo()
+{
+    // If typing inside any inline input (Find/Replace, Formula Bar, Filter, or cell editor),
+    // let that QLineEdit handle undo natively.
+    if (auto* lineEdit = qobject_cast<QLineEdit*>(QApplication::focusWidget())) {
+        if (!lineEdit->isReadOnly() && lineEdit->isUndoAvailable()) {
+            lineEdit->undo();
+            return;
+        }
+    }
+
+    if (m_activeKind == ActiveDocumentKind::Markdown) {
+        m_editor->undo();
+    } else if (m_activeKind == ActiveDocumentKind::Sheet) {
+        m_sheetWidget->undo();
+    }
+}
+
+void MainWindow::triggerRedo()
+{
+    if (auto* lineEdit = qobject_cast<QLineEdit*>(QApplication::focusWidget())) {
+        if (!lineEdit->isReadOnly() && lineEdit->isRedoAvailable()) {
+            lineEdit->redo();
+            return;
+        }
+    }
+
+    if (m_activeKind == ActiveDocumentKind::Markdown) {
+        m_editor->redo();
+    } else if (m_activeKind == ActiveDocumentKind::Sheet) {
+        m_sheetWidget->redo();
+    }
+}
+
+void MainWindow::recordNavigation(const QString& canonicalPath)
+{
+    if (m_navigatingHistory || canonicalPath.isEmpty()) {
+        return;
+    }
+
+    if (m_navIndex >= 0 && m_navIndex < m_navHistory.size() && m_navHistory.at(m_navIndex) == canonicalPath) {
+        return;
+    }
+
+    if (m_navIndex + 1 < m_navHistory.size()) {
+        m_navHistory.erase(m_navHistory.begin() + m_navIndex + 1, m_navHistory.end());
+    }
+
+    m_navHistory.append(canonicalPath);
+    if (m_navHistory.size() > kMaxNavHistory) {
+        m_navHistory.removeFirst();
+    }
+    m_navIndex = static_cast<int>(m_navHistory.size()) - 1;
+}
+
+void MainWindow::navigateBack()
+{
+    int targetIndex = m_navIndex - 1;
+    while (targetIndex >= 0 && !QFileInfo::exists(m_navHistory.at(targetIndex))) {
+        m_navHistory.removeAt(targetIndex);
+        --m_navIndex;
+        --targetIndex;
+    }
+
+    if (targetIndex < 0) {
+        updateActionStates();
+        return;
+    }
+
+    const QString targetPath = m_navHistory.at(targetIndex);
+    const QString previousPath = m_currentFilePath;
+    m_navigatingHistory = true;
+    openNotePath(targetPath);
+    m_navigatingHistory = false;
+
+    if (m_currentFilePath != previousPath && m_currentFilePath == targetPath) {
+        m_navIndex = targetIndex;
+    }
+    updateActionStates();
+}
+
+void MainWindow::navigateForward()
+{
+    int targetIndex = m_navIndex + 1;
+    while (targetIndex < m_navHistory.size() && !QFileInfo::exists(m_navHistory.at(targetIndex))) {
+        m_navHistory.removeAt(targetIndex);
+    }
+
+    if (targetIndex >= m_navHistory.size()) {
+        updateActionStates();
+        return;
+    }
+
+    const QString targetPath = m_navHistory.at(targetIndex);
+    const QString previousPath = m_currentFilePath;
+    m_navigatingHistory = true;
+    openNotePath(targetPath);
+    m_navigatingHistory = false;
+
+    if (m_currentFilePath != previousPath && m_currentFilePath == targetPath) {
+        m_navIndex = targetIndex;
+    }
+    updateActionStates();
+}
+
+void MainWindow::zoomInEditor()
+{
+    applyEditorZoom(m_editorZoomDelta + 1);
+}
+
+void MainWindow::zoomOutEditor()
+{
+    applyEditorZoom(m_editorZoomDelta - 1);
+}
+
+void MainWindow::resetEditorZoom()
+{
+    applyEditorZoom(0);
+}
+
+void MainWindow::applyEditorZoom(int zoomDelta)
+{
+    const int clamped = std::clamp(zoomDelta, kMinZoomDelta, kMaxZoomDelta);
+    m_editorZoomDelta = clamped;
+
+    QFont font = m_editor->font();
+    const qreal newSize = std::max(7.0, m_editorBasePointSize + static_cast<qreal>(m_editorZoomDelta));
+    font.setPointSizeF(newSize);
+    m_editor->setFont(font);
+    m_editor->document()->setDefaultFont(font);
+
+    const qreal spaceWidth = QFontMetricsF(font).horizontalAdvance(QLatin1Char(' '));
+    m_editor->setTabStopDistance(spaceWidth * static_cast<qreal>(kEditorTabSpaces));
+
+    if (m_editor->highlighter()) {
+        m_editor->highlighter()->refreshPalette(m_editor->palette());
+    }
+
+    QSettings().setValue(QString::fromLatin1(kSettingsEditorZoomKey), m_editorZoomDelta);
 }
 
 void MainWindow::createNoteFromTemplate()
@@ -924,8 +1332,8 @@ bool MainWindow::createAndOpenSheet(const QString& dirPath, const QString& sheet
     starter.sheetName = QStringLiteral("Sheet1");
     starter.columnCount = 4;
     starter.rows = {
-        {QStringLiteral("Item"), QStringLiteral("Done"), QStringLiteral("Value"), QStringLiteral("Notes")},
-        {QString(), QStringLiteral("[ ]"), QString(), QString()},
+        {QStringLiteral("Item"), QStringLiteral("Status"), QStringLiteral("Done"), QStringLiteral("Notes")},
+        {QString(), QStringLiteral("To Do"), QStringLiteral("[ ]"), QString()},
     };
 
     QString err;
@@ -953,6 +1361,11 @@ void MainWindow::restoreWindowState()
     if (!splitterState.isEmpty()) {
         m_mainSplitter->restoreState(splitterState);
     }
+
+    const int savedZoom = settings.value(QString::fromLatin1(kSettingsEditorZoomKey), 0).toInt();
+    if (savedZoom != 0) {
+        applyEditorZoom(savedZoom);
+    }
 }
 
 void MainWindow::saveWindowState() const
@@ -960,6 +1373,10 @@ void MainWindow::saveWindowState() const
     QSettings settings;
     settings.setValue(QString::fromLatin1(kSettingsGeometryKey), saveGeometry());
     settings.setValue(QString::fromLatin1(kSettingsMainSplitterKey), m_mainSplitter->saveState());
+    settings.setValue(QString::fromLatin1(kSettingsEditorZoomKey), m_editorZoomDelta);
+    if (!m_currentFilePath.isEmpty()) {
+        settings.setValue(QString::fromLatin1(kSettingsLastActiveFileKey), m_currentFilePath);
+    }
 }
 
 void MainWindow::updateWindowTitle()
@@ -982,6 +1399,10 @@ void MainWindow::updateActionStates()
     const bool docOpen = !m_currentFilePath.isEmpty();
     const bool modified = docOpen && isActiveDocumentModified();
     const bool sheetActive = (m_activeKind == ActiveDocumentKind::Sheet);
+    const bool markdownActive = (m_activeKind == ActiveDocumentKind::Markdown);
+
+    m_navBackAction->setEnabled(m_navIndex > 0);
+    m_navForwardAction->setEnabled(m_navIndex >= 0 && m_navIndex + 1 < m_navHistory.size());
 
     m_newNoteAction->setEnabled(vaultOpen);
     m_newFromTemplateAction->setEnabled(vaultOpen);
@@ -989,7 +1410,16 @@ void MainWindow::updateActionStates()
     m_newFolderAction->setEnabled(vaultOpen);
     m_quickSwitcherAction->setEnabled(vaultOpen);
     m_saveAction->setEnabled(modified);
+
+    m_findAction->setEnabled(markdownActive);
+    m_replaceAction->setEnabled(markdownActive);
     m_previewAction->setEnabled(!sheetActive);
+    m_toggleBoardAction->setEnabled(sheetActive);
+
+    const bool canUndo = (markdownActive && m_editorCanUndo) || (sheetActive && m_sheetWidget->canUndo());
+    const bool canRedo = (markdownActive && m_editorCanRedo) || (sheetActive && m_sheetWidget->canRedo());
+    m_undoAction->setEnabled(canUndo);
+    m_redoAction->setEnabled(canRedo);
 }
 
 bool MainWindow::isActiveDocumentModified() const

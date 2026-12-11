@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.22)
 
 project(folio
-    VERSION 0.3.0
+    VERSION 0.4.0
     DESCRIPTION "Offline-first C++20 and Qt 6 personal knowledge management desktop app"
     LANGUAGES C CXX
 )
@@ -20,6 +20,7 @@ find_package(Qt6 6.2 REQUIRED COMPONENTS Widgets Concurrent)
 find_package(SQLite3 REQUIRED)
 
 include(FetchContent)
+include(GNUInstallDirs)
 
 # ---------------------------------------------------------------------------
 # md4c-html (system package on Fedora or automatic FetchContent fallback)
@@ -101,6 +102,8 @@ add_executable(folio
     src/MarkdownHighlighter.cpp
     src/MarkdownRenderer.h
     src/MarkdownRenderer.cpp
+    src/FindReplaceBar.h
+    src/FindReplaceBar.cpp
     src/VaultIndex.h
     src/VaultIndex.cpp
     src/QuickSwitcherDialog.h
@@ -113,12 +116,17 @@ add_executable(folio
     src/FormulaEvaluator.cpp
     src/SheetIO.h
     src/SheetIO.cpp
+    src/SheetUndoCommands.h
+    src/SheetUndoCommands.cpp
     src/SheetModel.h
     src/SheetModel.cpp
     src/SheetCellDelegate.h
     src/SheetCellDelegate.cpp
+    src/KanbanView.h
+    src/KanbanView.cpp
     src/SheetWidget.h
     src/SheetWidget.cpp
+    resources/resources.qrc
 )
 
 target_link_libraries(folio
@@ -138,6 +146,43 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     )
 endif()
 
+# ---------------------------------------------------------------------------
+# Linux Desktop Installation Rules (works with ~/.local or /usr)
+# ---------------------------------------------------------------------------
 install(TARGETS folio
-    RUNTIME DESTINATION bin
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
+
+install(FILES data/folio.desktop
+    DESTINATION ${CMAKE_INSTALL_DATADIR}/applications
+)
+
+install(FILES resources/app_icon.svg
+    DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps
+    RENAME folio.svg
+)
+
+# ---------------------------------------------------------------------------
+# CPack RPM Packaging for Fedora Linux
+# ---------------------------------------------------------------------------
+set(CPACK_PACKAGE_NAME "folio")
+set(CPACK_PACKAGE_VENDOR "FolioPKM")
+set(CPACK_PACKAGE_CONTACT "FolioPKM <folio@local>")
+set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "Offline-first C++20 and Qt 6 personal knowledge manager")
+set(CPACK_PACKAGE_VERSION_MAJOR ${PROJECT_VERSION_MAJOR})
+set(CPACK_PACKAGE_VERSION_MINOR ${PROJECT_VERSION_MINOR})
+set(CPACK_PACKAGE_VERSION_PATCH ${PROJECT_VERSION_PATCH})
+set(CPACK_GENERATOR "RPM")
+set(CPACK_RPM_PACKAGE_RELEASE "1")
+set(CPACK_RPM_PACKAGE_LICENSE "MIT")
+set(CPACK_RPM_PACKAGE_GROUP "Applications/Productivity")
+set(CPACK_RPM_PACKAGE_REQUIRES "qt6-qtbase-gui, qt6-qtsvg, sqlite-libs")
+set(CPACK_RPM_EXCLUDE_FROM_AUTO_FILELIST_ADDITION
+    /usr/share/applications
+    /usr/share/icons
+    /usr/share/icons/hicolor
+    /usr/share/icons/hicolor/scalable
+    /usr/share/icons/hicolor/scalable/apps
+)
+
+include(CPack)

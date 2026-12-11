@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="folioBg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#2B4C7E"/>
+      <stop offset="100%" stop-color="#1B2E4B"/>
+    </linearGradient>
+    <linearGradient id="folioPage" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#F8FAFC"/>
+      <stop offset="100%" stop-color="#E2E8F0"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Rounded app badge -->
+  <rect x="8" y="8" width="112" height="112" rx="24" fill="url(#folioBg)"/>
+  <rect x="9.5" y="9.5" width="109" height="109" rx="22.5" fill="none" stroke="#FFFFFF" stroke-opacity="0.14" stroke-width="1.5"/>
+
+  <!-- Minimalist folio sheet -->
+  <path d="M34 26 H78 L96 44 V100 C96 102.2 94.2 104 92 104 H34 C31.8 104 30 102.2 30 100 V30 C30 27.8 31.8 26 34 26 Z" fill="url(#folioPage)"/>
+  <!-- Folded corner -->
+  <path d="M78 26 V40 C78 42.2 79.8 44 82 44 H96 Z" fill="#CBD5E1"/>
+
+  <!-- Heading bar & Markdown lines -->
+  <rect x="40" y="42" width="28" height="6" rx="3" fill="#2B4C7E"/>
+  <rect x="40" y="54" width="46" height="4" rx="2" fill="#64748B"/>
+  <rect x="40" y="63" width="38" height="4" rx="2" fill="#94A3B8"/>
+
+  <!-- Compact Kanban / sheet grid accent -->
+  <rect x="40" y="75" width="13" height="19" rx="3" fill="#3B82F6" fill-opacity="0.22" stroke="#3B82F6" stroke-width="1.5"/>
+  <rect x="57" y="75" width="13" height="19" rx="3" fill="#10B981" fill-opacity="0.22" stroke="#10B981" stroke-width="1.5"/>
+  <rect x="74" y="75" width="12" height="19" rx="3" fill="#6366F1" fill-opacity="0.22" stroke="#6366F1" stroke-width="1.5"/>
+</svg>

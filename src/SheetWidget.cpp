@@ -1,13 +1,16 @@
 #include "SheetWidget.h"
 
 #include "FormulaEvaluator.h"
+#include "KanbanView.h"
 #include "SheetCellDelegate.h"
 #include "SheetIO.h"
 #include "SheetModel.h"
 
 #include <QAbstractItemView>
 #include <QAction>
+#include <QButtonGroup>
 #include <QClipboard>
+#include <QComboBox>
 #include <QDateTime>
 #include <QDesktopServices>
 #include <QEvent>
@@ -19,6 +22,7 @@
 #include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QHeaderView>
+#include <QItemSelection>
 #include <QItemSelectionModel>
 #include <QKeyEvent>
 #include <QKeySequence>
@@ -29,13 +33,19 @@
 #include <QPushButton>
 #include <QSignalBlocker>
 #include <QSortFilterProxyModel>
+#include <QStackedWidget>
 #include <QTableView>
 #include <QTimer>
+#include <QUndoStack>
 #include <QUrl>
 #include <QVBoxLayout>
 
+#include <algorithm>
+
 namespace {
 constexpr int kExternalReloadDebounceMs = 350;
+constexpr int kTableViewIndex = 0;
+constexpr int kBoardViewIndex = 1;
 } // namespace
 
 SheetWidget::SheetWidget(QWidget* parent)
@@ -45,13 +55,75 @@ SheetWidget::SheetWidget(QWidget* parent)
     rootLayout->setContentsMargins(0, 0, 0, 0);
     rootLayout->setSpacing(0);
 
-    // Top row: Coordinate badge + Formula bar + structural & external-app buttons.
-    auto* formulaBarContainer = new QWidget(this);
-    auto* formulaLayout = new QHBoxLayout(formulaBarContainer);
-    formulaLayout->setContentsMargins(8, 6, 8, 4);
+    // Top row: Segmented Table | Board toggle + Group By selector + Filter + Open in External App.
+    auto* topBarContainer = new QWidget(this);
+    auto* topBarLayout = new QHBoxLayout(topBarContainer);
+    topBarLayout->setContentsMargins(8, 6, 8, 4);
+    topBarLayout->setSpacing(6);
+
+    auto* segmentedFrame = new QWidget(topBarContainer);
+    auto* segmentedLayout = new QHBoxLayout(segmentedFrame);
+    segmentedLayout->setContentsMargins(0, 0, 0, 0);
+    segmentedLayout->setSpacing(0);
+
+    m_tableModeButton = new QPushButton(tr("Table"), segmentedFrame);
+    m_tableModeButton->setCheckable(true);
+    m_tableModeButton->setChecked(true);
+    m_tableModeButton->setToolTip(tr("Spreadsheet table view (Ctrl+Shift+K)"));
+
+    m_boardModeButton = new QPushButton(tr("Board"), segmentedFrame);
+    m_boardModeButton->setCheckable(true);
+    m_boardModeButton->setToolTip(tr("Kanban board view grouped by column (Ctrl+Shift+K)"));
+
+    m_viewModeGroup = new QButtonGroup(this);
+    m_viewModeGroup->setExclusive(true);
+    m_viewModeGroup->addButton(m_tableModeButton, kTableViewIndex);
+    m_viewModeGroup->addButton(m_boardModeButton, kBoardViewIndex);
+    connect(m_viewModeGroup, &QButtonGroup::idClicked, this, &SheetWidget::onViewToggleClicked);
+
+    segmentedLayout->addWidget(m_tableModeButton);
+    segmentedLayout->addWidget(m_boardModeButton);
+    topBarLayout->addWidget(segmentedFrame);
+
+    m_groupByLabel = new QLabel(tr("Group By:"), topBarContainer);
+    m_groupByCombo = new QComboBox(topBarContainer);
+    m_groupByCombo->setMinimumWidth(130);
+    m_groupByLabel->hide();
+    m_groupByCombo->hide();
+    connect(m_groupByCombo, &QComboBox::currentIndexChanged, this, &SheetWidget::onGroupByColumnChanged);
+
+    topBarLayout->addWidget(m_groupByLabel);
+    topBarLayout->addWidget(m_groupByCombo);
+
+    auto* filterLabel = new QLabel(tr("Filter:"), topBarContainer);
+    topBarLayout->addWidget(filterLabel);
+
+    m_filterInput = new QLineEdit(topBarContainer);
+    m_filterInput->setPlaceholderText(tr("Filter rows across all columns..."));
+    m_filterInput->setClearButtonEnabled(true);
+    connect(m_filterInput, &QLineEdit::textChanged, this, &SheetWidget::onFilterTextChanged);
+    topBarLayout->addWidget(m_filterInput, 1);
+
+    m_openLinkButton = new QPushButton(tr("Open Linked Note"), topBarContainer);
+    m_openLinkButton->setEnabled(false);
+    m_openLinkButton->setToolTip(tr("Open the [[wikilink]] in the selected cell (or Ctrl+Click cell)"));
+    connect(m_openLinkButton, &QPushButton::clicked, this, &SheetWidget::onOpenLinkedNoteClicked);
+    topBarLayout->addWidget(m_openLinkButton);
+
+    m_openExternalButton = new QPushButton(tr("Open in External App"), topBarContainer);
+    m_openExternalButton->setToolTip(tr("Launch this sheet in LibreOffice Calc or your default spreadsheet app"));
+    connect(m_openExternalButton, &QPushButton::clicked, this, &SheetWidget::onOpenInExternalApp);
+    topBarLayout->addWidget(m_openExternalButton);
+
+    rootLayout->addWidget(topBarContainer);
+
+    // Second row (Table mode only): Coordinate badge + Formula bar + structural row/column buttons.
+    m_formulaBarContainer = new QWidget(this);
+    auto* formulaLayout = new QHBoxLayout(m_formulaBarContainer);
+    formulaLayout->setContentsMargins(8, 2, 8, 6);
     formulaLayout->setSpacing(6);
 
-    m_coordLabel = new QLabel(QStringLiteral("A1"), formulaBarContainer);
+    m_coordLabel = new QLabel(QStringLiteral("A1"), m_formulaBarContainer);
     QFont monoFont = QFontDatabase::systemFont(QFontDatabase::FixedFont);
     monoFont.setBold(true);
     m_coordLabel->setFont(monoFont);
@@ -60,60 +132,35 @@ SheetWidget::SheetWidget(QWidget* parent)
     m_coordLabel->setFrameShape(QFrame::StyledPanel);
     formulaLayout->addWidget(m_coordLabel);
 
-    m_formulaBar = new QLineEdit(formulaBarContainer);
+    m_formulaBar = new QLineEdit(m_formulaBarContainer);
     m_formulaBar->setPlaceholderText(tr("Cell value or formula (e.g., =SUM(C2:C5), [ ], [[Note]])"));
     m_formulaBar->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
     connect(m_formulaBar, &QLineEdit::returnPressed, this, &SheetWidget::onFormulaBarReturnPressed);
     formulaLayout->addWidget(m_formulaBar, 1);
 
-    m_addRowButton = new QPushButton(tr("+ Row"), formulaBarContainer);
-    m_removeRowButton = new QPushButton(tr("- Row"), formulaBarContainer);
-    m_addColButton = new QPushButton(tr("+ Col"), formulaBarContainer);
-    m_removeColButton = new QPushButton(tr("- Col"), formulaBarContainer);
-    m_openExternalButton = new QPushButton(tr("Open in External App"), formulaBarContainer);
-    m_openExternalButton->setToolTip(tr("Launch this sheet in LibreOffice Calc or your default spreadsheet app"));
+    m_addRowButton = new QPushButton(tr("+ Row"), m_formulaBarContainer);
+    m_removeRowButton = new QPushButton(tr("- Row"), m_formulaBarContainer);
+    m_addColButton = new QPushButton(tr("+ Col"), m_formulaBarContainer);
+    m_removeColButton = new QPushButton(tr("- Col"), m_formulaBarContainer);
 
     connect(m_addRowButton, &QPushButton::clicked, this, &SheetWidget::onAddRow);
     connect(m_removeRowButton, &QPushButton::clicked, this, &SheetWidget::onRemoveRow);
     connect(m_addColButton, &QPushButton::clicked, this, &SheetWidget::onAddColumn);
     connect(m_removeColButton, &QPushButton::clicked, this, &SheetWidget::onRemoveColumn);
-    connect(m_openExternalButton, &QPushButton::clicked, this, &SheetWidget::onOpenInExternalApp);
 
     formulaLayout->addWidget(m_addRowButton);
     formulaLayout->addWidget(m_removeRowButton);
     formulaLayout->addWidget(m_addColButton);
     formulaLayout->addWidget(m_removeColButton);
-    formulaLayout->addWidget(m_openExternalButton);
 
-    rootLayout->addWidget(formulaBarContainer);
+    rootLayout->addWidget(m_formulaBarContainer);
 
-    // Second row: Live cross-column filter + quick Open Linked Note button.
-    auto* filterContainer = new QWidget(this);
-    auto* filterLayout = new QHBoxLayout(filterContainer);
-    filterLayout->setContentsMargins(8, 2, 8, 6);
-    filterLayout->setSpacing(6);
-
-    auto* filterLabel = new QLabel(tr("Filter:"), filterContainer);
-    filterLayout->addWidget(filterLabel);
-
-    m_filterInput = new QLineEdit(filterContainer);
-    m_filterInput->setPlaceholderText(tr("Filter rows across all columns..."));
-    m_filterInput->setClearButtonEnabled(true);
-    connect(m_filterInput, &QLineEdit::textChanged, this, &SheetWidget::onFilterTextChanged);
-    filterLayout->addWidget(m_filterInput, 1);
-
-    m_openLinkButton = new QPushButton(tr("Open Linked Note"), filterContainer);
-    m_openLinkButton->setEnabled(false);
-    m_openLinkButton->setToolTip(tr("Open the [[wikilink]] in the selected cell (or Ctrl+Click cell)"));
-    connect(m_openLinkButton, &QPushButton::clicked, this, &SheetWidget::onOpenLinkedNoteClicked);
-    filterLayout->addWidget(m_openLinkButton);
-
-    rootLayout->addWidget(filterContainer);
-
-    // Model, Proxy, Delegate, and QTableView.
+    // Model, Proxy, Delegate, QTableView, and KanbanView inside an internal QStackedWidget.
     m_model = new SheetModel(this);
     connect(m_model, &SheetModel::modifiedChanged, this, &SheetWidget::modifiedChanged);
     connect(m_model, &QAbstractItemModel::dataChanged, this, &SheetWidget::onModelDataChanged);
+    connect(m_model->undoStack(), &QUndoStack::canUndoChanged, this, &SheetWidget::undoAvailabilityChanged);
+    connect(m_model->undoStack(), &QUndoStack::canRedoChanged, this, &SheetWidget::undoAvailabilityChanged);
 
     m_proxyModel = new QSortFilterProxyModel(this);
     m_proxyModel->setSourceModel(m_model);
@@ -127,7 +174,9 @@ SheetWidget::SheetWidget(QWidget* parent)
     m_delegate = new SheetCellDelegate(this);
     connect(m_delegate, &SheetCellDelegate::wikilinkActivated, this, &SheetWidget::wikilinkActivated);
 
-    m_tableView = new QTableView(this);
+    m_viewStack = new QStackedWidget(this);
+
+    m_tableView = new QTableView(m_viewStack);
     m_tableView->setModel(m_proxyModel);
     m_tableView->setItemDelegate(m_delegate);
     m_tableView->setFrameShape(QFrame::NoFrame);
@@ -146,12 +195,26 @@ SheetWidget::SheetWidget(QWidget* parent)
             &QItemSelectionModel::currentChanged,
             this,
             &SheetWidget::onCurrentCellChanged);
+    connect(m_tableView->selectionModel(),
+            &QItemSelectionModel::selectionChanged,
+            this,
+            &SheetWidget::onSelectionChanged);
     connect(m_tableView,
             &QTableView::customContextMenuRequested,
             this,
             &SheetWidget::onTableContextMenuRequested);
 
-    rootLayout->addWidget(m_tableView, 1);
+    m_kanbanView = new KanbanView(m_model, m_viewStack);
+    connect(m_kanbanView, &KanbanView::wikilinkActivated, this, &SheetWidget::wikilinkActivated);
+    connect(m_kanbanView, &KanbanView::columnsSchemaChanged, this, [this]() {
+        refreshGroupByCombo(false);
+    });
+
+    m_viewStack->addWidget(m_tableView);  // index 0
+    m_viewStack->addWidget(m_kanbanView); // index 1
+    m_viewStack->setCurrentIndex(kTableViewIndex);
+
+    rootLayout->addWidget(m_viewStack, 1);
     setFocusProxy(m_tableView);
 
     // Watch active sheet file for external edits (e.g., LibreOffice Calc).
@@ -180,11 +243,14 @@ bool SheetWidget::loadFile(const QString& filePath, QString* errorOut)
         m_filterInput->clear();
     }
     m_proxyModel->setFilterFixedString(QString{});
+    m_kanbanView->setFilterText(QString{});
+
     // Reset to original file order on load; user can click any column header to sort.
     m_proxyModel->sort(-1);
     m_tableView->horizontalHeader()->setSortIndicator(-1, Qt::AscendingOrder);
 
     m_model->loadFromSheetData(loaded);
+    refreshGroupByCombo(true);
     updateWatchedSheetFile(m_filePath);
 
     if (m_proxyModel->rowCount() > 0 && m_proxyModel->columnCount() > 0) {
@@ -194,6 +260,7 @@ bool SheetWidget::loadFile(const QString& filePath, QString* errorOut)
 
     syncFormulaBarFromCurrentCell();
     emit activeCellChanged(activeCellSummary());
+    emit undoAvailabilityChanged();
     return true;
 }
 
@@ -222,7 +289,7 @@ bool SheetWidget::saveFile(QString* errorOut)
 
     if (ok) {
         m_lastKnownMtimeMs = QFileInfo(m_filePath).lastModified().toMSecsSinceEpoch();
-        m_model->setModified(false);
+        m_model->markClean();
     }
 
     updateWatchedSheetFile(m_filePath);
@@ -237,6 +304,7 @@ void SheetWidget::clear()
     }
     m_filePath.clear();
     m_lastKnownMtimeMs = 0;
+    setBoardViewActive(false);
     m_model->clear();
     {
         const QSignalBlocker formulaBlocker(m_formulaBar);
@@ -247,8 +315,89 @@ void SheetWidget::clear()
         m_filterInput->clear();
     }
     m_proxyModel->setFilterFixedString(QString{});
+    m_kanbanView->setFilterText(QString{});
+    m_groupByCombo->clear();
     m_coordLabel->setText(QStringLiteral("--"));
     m_openLinkButton->setEnabled(false);
+    emit undoAvailabilityChanged();
+}
+
+void SheetWidget::undo()
+{
+    if (m_model->undoStack()->canUndo()) {
+        m_model->undoStack()->undo();
+        syncFormulaBarFromCurrentCell();
+        emit activeCellChanged(activeCellSummary());
+    }
+}
+
+void SheetWidget::redo()
+{
+    if (m_model->undoStack()->canRedo()) {
+        m_model->undoStack()->redo();
+        syncFormulaBarFromCurrentCell();
+        emit activeCellChanged(activeCellSummary());
+    }
+}
+
+bool SheetWidget::canUndo() const
+{
+    return m_model->undoStack()->canUndo();
+}
+
+bool SheetWidget::canRedo() const
+{
+    return m_model->undoStack()->canRedo();
+}
+
+QUndoStack* SheetWidget::undoStack() const noexcept
+{
+    return m_model->undoStack();
+}
+
+void SheetWidget::setBoardViewActive(bool boardActive)
+{
+    const int targetIndex = boardActive ? kBoardViewIndex : kTableViewIndex;
+    if (m_viewStack->currentIndex() == targetIndex && m_kanbanView->isBoardActive() == boardActive) {
+        return;
+    }
+
+    {
+        const QSignalBlocker b1(m_tableModeButton);
+        const QSignalBlocker b2(m_boardModeButton);
+        m_tableModeButton->setChecked(!boardActive);
+        m_boardModeButton->setChecked(boardActive);
+    }
+
+    m_groupByLabel->setVisible(boardActive);
+    m_groupByCombo->setVisible(boardActive);
+    m_formulaBarContainer->setVisible(!boardActive);
+    m_openLinkButton->setVisible(!boardActive);
+
+    if (boardActive) {
+        refreshGroupByCombo(m_groupByCombo->count() == 0);
+        m_kanbanView->setBoardActive(true);
+        m_viewStack->setCurrentIndex(kBoardViewIndex);
+        setFocusProxy(m_kanbanView);
+    } else {
+        m_kanbanView->setBoardActive(false);
+        m_viewStack->setCurrentIndex(kTableViewIndex);
+        setFocusProxy(m_tableView);
+        syncFormulaBarFromCurrentCell();
+    }
+
+    emit activeCellChanged(activeCellSummary());
+    emit viewModeChanged(boardActive);
+}
+
+void SheetWidget::toggleViewMode()
+{
+    setBoardViewActive(!isBoardViewActive());
+}
+
+bool SheetWidget::isBoardViewActive() const noexcept
+{
+    return m_viewStack->currentIndex() == kBoardViewIndex;
 }
 
 QString SheetWidget::currentFilePath() const noexcept
@@ -263,14 +412,40 @@ bool SheetWidget::isModified() const noexcept
 
 QString SheetWidget::activeCellSummary() const
 {
+    if (isBoardViewActive()) {
+        const int cardCount = std::max(0, m_model->rowCount() - 1);
+        return tr("Board  ·  %1 rows × %2 cols").arg(cardCount).arg(m_model->columnCount());
+    }
+
     const QModelIndex src = currentSourceIndex();
     const QString coord = src.isValid()
         ? FormulaEvaluator::cellCoordinate(src.row(), src.column())
         : QStringLiteral("--");
-    return tr("Cell %1  ·  %2 rows × %3 cols")
-        .arg(coord)
-        .arg(m_model->rowCount())
-        .arg(m_model->columnCount());
+
+    QString summary = tr("Cell %1  ·  %2 rows × %3 cols")
+                          .arg(coord)
+                          .arg(m_model->rowCount())
+                          .arg(m_model->columnCount());
+
+    if (const QItemSelectionModel* selModel = m_tableView->selectionModel()) {
+        const QModelIndexList selectedProxy = selModel->selectedIndexes();
+        if (selectedProxy.size() >= 2) {
+            QModelIndexList sourceIndexes;
+            sourceIndexes.reserve(selectedProxy.size());
+            for (const QModelIndex& proxyIdx : selectedProxy) {
+                sourceIndexes.append(m_proxyModel->mapToSource(proxyIdx));
+            }
+            const SheetModel::NumericSelectionStats stats = m_model->computeNumericStats(sourceIndexes);
+            if (stats.numericCount >= 2) {
+                summary.append(
+                    tr("  ·  Sum: %1  ·  Avg: %2")
+                        .arg(FormulaEvaluator::formatNumber(stats.sum),
+                             FormulaEvaluator::formatNumber(stats.avg)));
+            }
+        }
+    }
+
+    return summary;
 }
 
 bool SheetWidget::eventFilter(QObject* watched, QEvent* event)
@@ -303,9 +478,18 @@ void SheetWidget::onCurrentCellChanged(const QModelIndex& current, const QModelI
     emit activeCellChanged(activeCellSummary());
 }
 
+void SheetWidget::onSelectionChanged(const QItemSelection& selected, const QItemSelection& deselected)
+{
+    Q_UNUSED(selected);
+    Q_UNUSED(deselected);
+    emit activeCellChanged(activeCellSummary());
+}
+
 void SheetWidget::onModelDataChanged()
 {
     syncFormulaBarFromCurrentCell();
+    refreshGroupByCombo(false);
+    emit activeCellChanged(activeCellSummary());
 }
 
 void SheetWidget::onFormulaBarReturnPressed()
@@ -322,6 +506,41 @@ void SheetWidget::onFormulaBarReturnPressed()
 void SheetWidget::onFilterTextChanged(const QString& text)
 {
     m_proxyModel->setFilterFixedString(text);
+    m_kanbanView->setFilterText(text);
+}
+
+void SheetWidget::onViewToggleClicked(int id)
+{
+    setBoardViewActive(id == kBoardViewIndex);
+}
+
+void SheetWidget::onGroupByColumnChanged(int index)
+{
+    if (index >= 0) {
+        m_kanbanView->setGroupColumn(index);
+    }
+}
+
+void SheetWidget::refreshGroupByCombo(bool autoSelectRecommended)
+{
+    const QStringList names = m_kanbanView->headerColumnNames();
+    const int prevSelection = autoSelectRecommended ? m_kanbanView->recommendedGroupColumn() : m_kanbanView->groupColumn();
+
+    const QSignalBlocker blocker(m_groupByCombo);
+    m_groupByCombo->clear();
+    for (int i = 0; i < names.size(); ++i) {
+        m_groupByCombo->addItem(names.at(i), i);
+    }
+
+    if (!names.isEmpty()) {
+        int chosen = prevSelection;
+        if (chosen < 0 || chosen >= names.size()) {
+            chosen = m_kanbanView->recommendedGroupColumn();
+        }
+        chosen = std::clamp(chosen, 0, static_cast<int>(names.size()) - 1);
+        m_groupByCombo->setCurrentIndex(chosen);
+        m_kanbanView->setGroupColumn(chosen);
+    }
 }
 
 void SheetWidget::onAddRow()
@@ -425,6 +644,14 @@ void SheetWidget::onTableContextMenuRequested(const QPoint& pos)
         connect(openLinkAction, &QAction::triggered, this, &SheetWidget::onOpenLinkedNoteClicked);
         menu.addSeparator();
     }
+
+    QAction* undoAction = menu.addAction(tr("Undo"));
+    undoAction->setEnabled(canUndo());
+    QAction* redoAction = menu.addAction(tr("Redo"));
+    redoAction->setEnabled(canRedo());
+    connect(undoAction, &QAction::triggered, this, &SheetWidget::undo);
+    connect(redoAction, &QAction::triggered, this, &SheetWidget::redo);
+    menu.addSeparator();
 
     QAction* copyAction = menu.addAction(tr("Copy (TSV)"));
     QAction* pasteAction = menu.addAction(tr("Paste (TSV)"));

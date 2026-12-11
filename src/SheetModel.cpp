@@ -1,12 +1,19 @@
 #include "SheetModel.h"
 
+#include <QSet>
 #include <QStringList>
 
 #include <algorithm>
+#include <cstdint>
+#include <utility>
 
 SheetModel::SheetModel(QObject* parent)
     : QAbstractTableModel(parent)
+    , m_undoStack(new QUndoStack(this))
 {
+    connect(m_undoStack, &QUndoStack::cleanChanged, this, [this](bool clean) {
+        setModified(!clean);
+    });
 }
 
 int SheetModel::rowCount(const QModelIndex& parent) const
@@ -124,15 +131,19 @@ bool SheetModel::setData(const QModelIndex& index, const QVariant& value, int ro
         return false;
     }
 
+    const QString oldText = m_rawCells.at(r).at(c);
     const QString newText = value.toString();
-    if (m_rawCells[r][c] == newText) {
+    if (oldText == newText) {
         return false;
     }
 
-    m_rawCells[r][c] = newText;
-    recalculateAll(true);
-    emit dataChanged(index, index);
-    setModified(true);
+    m_undoStack->push(new SetCellCommand(
+        this,
+        r,
+        c,
+        oldText,
+        newText,
+        tr("Edit %1").arg(FormulaEvaluator::cellCoordinate(r, c))));
     return true;
 }
 
@@ -158,6 +169,8 @@ Qt::ItemFlags SheetModel::flags(const QModelIndex& index) const
 
 void SheetModel::loadFromSheetData(const SheetData& data)
 {
+    m_undoStack->clear();
+
     beginResetModel();
 
     m_sheetName = data.sheetName.isEmpty() ? QStringLiteral("Sheet1") : data.sheetName;
@@ -189,6 +202,7 @@ void SheetModel::loadFromSheetData(const SheetData& data)
     recalculateAll(false);
     endResetModel();
 
+    m_undoStack->setClean();
     setModified(false);
 }
 
@@ -203,12 +217,16 @@ SheetData SheetModel::toSheetData() const
 
 void SheetModel::clear()
 {
+    m_undoStack->clear();
+
     beginResetModel();
     m_rawCells.clear();
     m_evaluatedCells.clear();
     m_colCount = 0;
     m_sheetName = QStringLiteral("Sheet1");
     endResetModel();
+
+    m_undoStack->setClean();
     setModified(false);
 }
 
@@ -218,6 +236,74 @@ QString SheetModel::rawValue(int row, int col) const
         return {};
     }
     return m_rawCells.at(row).at(col);
+}
+
+FormulaEvaluator::EvalResult SheetModel::evaluatedValue(int row, int col) const
+{
+    if (row < 0 || row >= m_evaluatedCells.size() || col < 0 || col >= m_colCount) {
+        return {};
+    }
+    return m_evaluatedCells.at(row).at(col);
+}
+
+QVector<QString> SheetModel::rowValues(int row) const
+{
+    if (row < 0 || row >= m_rawCells.size()) {
+        return {};
+    }
+    return m_rawCells.at(row);
+}
+
+QVector<QString> SheetModel::columnValues(int col) const
+{
+    QVector<QString> out;
+    if (col < 0 || col >= m_colCount) {
+        return out;
+    }
+    out.reserve(m_rawCells.size());
+    for (const QVector<QString>& row : m_rawCells) {
+        out.append(col < row.size() ? row.at(col) : QString{});
+    }
+    return out;
+}
+
+SheetModel::NumericSelectionStats SheetModel::computeNumericStats(const QModelIndexList& sourceIndexes) const
+{
+    NumericSelectionStats stats;
+    QSet<std::uint64_t> seen;
+
+    for (const QModelIndex& idx : sourceIndexes) {
+        if (!idx.isValid()) {
+            continue;
+        }
+        const int r = idx.row();
+        const int c = idx.column();
+        if (r < 0 || r >= m_evaluatedCells.size() || c < 0 || c >= m_colCount) {
+            continue;
+        }
+        const std::uint64_t key = (static_cast<std::uint64_t>(static_cast<std::uint32_t>(r)) << 32)
+            | static_cast<std::uint32_t>(c);
+        if (seen.contains(key)) {
+            continue;
+        }
+        seen.insert(key);
+
+        const FormulaEvaluator::EvalResult& eval = m_evaluatedCells.at(r).at(c);
+        if (eval.isNumeric && !eval.isError) {
+            stats.sum += eval.numericValue;
+            ++stats.numericCount;
+        }
+    }
+
+    if (stats.numericCount > 0) {
+        stats.avg = stats.sum / static_cast<double>(stats.numericCount);
+    }
+    return stats;
+}
+
+QUndoStack* SheetModel::undoStack() const noexcept
+{
+    return m_undoStack;
 }
 
 bool SheetModel::isModified() const noexcept
@@ -234,29 +320,26 @@ void SheetModel::setModified(bool modified)
     emit modifiedChanged(m_modified);
 }
 
+void SheetModel::markClean()
+{
+    m_undoStack->setClean();
+    setModified(false);
+}
+
 void SheetModel::appendRow()
 {
     insertRowAt(rowCount());
 }
 
+void SheetModel::appendRowWithValues(const QVector<QString>& values, const QString& undoText)
+{
+    m_undoStack->push(new InsertRowCommand(this, rowCount(), values, undoText));
+}
+
 void SheetModel::insertRowAt(int row)
 {
     const int pos = std::clamp(row, 0, rowCount());
-    const int cols = std::max(1, m_colCount);
-
-    if (m_colCount == 0) {
-        beginInsertColumns(QModelIndex(), 0, cols - 1);
-        m_colCount = cols;
-        endInsertColumns();
-    }
-
-    beginInsertRows(QModelIndex(), pos, pos);
-    m_rawCells.insert(pos, QVector<QString>(m_colCount));
-    m_evaluatedCells.insert(pos, QVector<FormulaEvaluator::EvalResult>(m_colCount));
-    endInsertRows();
-
-    recalculateAll(true);
-    setModified(true);
+    m_undoStack->push(new InsertRowCommand(this, pos, {}, tr("Insert Row")));
 }
 
 void SheetModel::removeRowAt(int row)
@@ -264,14 +347,7 @@ void SheetModel::removeRowAt(int row)
     if (rowCount() <= 1 || row < 0 || row >= rowCount()) {
         return;
     }
-
-    beginRemoveRows(QModelIndex(), row, row);
-    m_rawCells.removeAt(row);
-    m_evaluatedCells.removeAt(row);
-    endRemoveRows();
-
-    recalculateAll(true);
-    setModified(true);
+    m_undoStack->push(new RemoveRowCommand(this, row, tr("Remove Row")));
 }
 
 void SheetModel::appendColumn()
@@ -282,24 +358,7 @@ void SheetModel::appendColumn()
 void SheetModel::insertColumnAt(int col)
 {
     const int pos = std::clamp(col, 0, columnCount());
-
-    if (rowCount() == 0) {
-        beginInsertRows(QModelIndex(), 0, 0);
-        m_rawCells.append(QVector<QString>(m_colCount));
-        m_evaluatedCells.append(QVector<FormulaEvaluator::EvalResult>(m_colCount));
-        endInsertRows();
-    }
-
-    beginInsertColumns(QModelIndex(), pos, pos);
-    ++m_colCount;
-    for (qsizetype r = 0; r < m_rawCells.size(); ++r) {
-        m_rawCells[r].insert(pos, QString{});
-        m_evaluatedCells[r].insert(pos, FormulaEvaluator::EvalResult{});
-    }
-    endInsertColumns();
-
-    recalculateAll(true);
-    setModified(true);
+    m_undoStack->push(new InsertColumnCommand(this, pos, {}, tr("Insert Column")));
 }
 
 void SheetModel::removeColumnAt(int col)
@@ -307,42 +366,37 @@ void SheetModel::removeColumnAt(int col)
     if (columnCount() <= 1 || col < 0 || col >= columnCount()) {
         return;
     }
-
-    beginRemoveColumns(QModelIndex(), col, col);
-    --m_colCount;
-    for (qsizetype r = 0; r < m_rawCells.size(); ++r) {
-        m_rawCells[r].removeAt(col);
-        m_evaluatedCells[r].removeAt(col);
-    }
-    endRemoveColumns();
-
-    recalculateAll(true);
-    setModified(true);
+    m_undoStack->push(new RemoveColumnCommand(this, col, tr("Remove Column")));
 }
 
 void SheetModel::clearCells(const QModelIndexList& sourceIndexes)
 {
-    bool anyChanged = false;
+    QVector<SheetCellChange> changes;
+    QSet<std::uint64_t> seen;
+
     for (const QModelIndex& idx : sourceIndexes) {
         if (!idx.isValid()) {
             continue;
         }
         const int r = idx.row();
         const int c = idx.column();
-        if (r >= 0 && r < m_rawCells.size() && c >= 0 && c < m_colCount) {
-            if (!m_rawCells[r][c].isEmpty()) {
-                m_rawCells[r][c].clear();
-                anyChanged = true;
-            }
+        if (r < 0 || r >= m_rawCells.size() || c < 0 || c >= m_colCount) {
+            continue;
+        }
+        const std::uint64_t key = (static_cast<std::uint64_t>(static_cast<std::uint32_t>(r)) << 32)
+            | static_cast<std::uint32_t>(c);
+        if (seen.contains(key)) {
+            continue;
+        }
+        seen.insert(key);
+
+        if (!m_rawCells.at(r).at(c).isEmpty()) {
+            changes.append(SheetCellChange{r, c, m_rawCells.at(r).at(c), QString{}});
         }
     }
 
-    if (anyChanged) {
-        recalculateAll(true);
-        if (rowCount() > 0 && columnCount() > 0) {
-            emit dataChanged(index(0, 0), index(rowCount() - 1, columnCount() - 1));
-        }
-        setModified(true);
+    if (!changes.isEmpty()) {
+        m_undoStack->push(new SetCellsBatchCommand(this, std::move(changes), tr("Clear Cells")));
     }
 }
 
@@ -409,57 +463,11 @@ void SheetModel::pasteTsvAt(int startRow, int startCol, const QString& tsvText)
 
     QVector<QStringList> grid;
     grid.reserve(lines.size());
-    int pasteCols = 0;
     for (const QString& line : lines) {
-        const QStringList cols = line.split(QLatin1Char('\t'));
-        pasteCols = std::max(pasteCols, static_cast<int>(cols.size()));
-        grid.append(cols);
+        grid.append(line.split(QLatin1Char('\t')));
     }
 
-    const int neededRows = startRow + static_cast<int>(grid.size());
-    const int neededCols = startCol + pasteCols;
-
-    if (neededCols > m_colCount) {
-        const int oldCols = m_colCount;
-        beginInsertColumns(QModelIndex(), oldCols, neededCols - 1);
-        m_colCount = neededCols;
-        for (qsizetype r = 0; r < m_rawCells.size(); ++r) {
-            m_rawCells[r].resize(m_colCount);
-            m_evaluatedCells[r].resize(m_colCount);
-        }
-        endInsertColumns();
-    }
-
-    if (neededRows > rowCount()) {
-        const int oldRows = rowCount();
-        beginInsertRows(QModelIndex(), oldRows, neededRows - 1);
-        for (int r = oldRows; r < neededRows; ++r) {
-            m_rawCells.append(QVector<QString>(m_colCount));
-            m_evaluatedCells.append(QVector<FormulaEvaluator::EvalResult>(m_colCount));
-        }
-        endInsertRows();
-    }
-
-    bool anyChanged = false;
-    for (qsizetype dr = 0; dr < grid.size(); ++dr) {
-        const QStringList& rowVals = grid.at(dr);
-        for (qsizetype dc = 0; dc < rowVals.size(); ++dc) {
-            const int r = startRow + static_cast<int>(dr);
-            const int c = startCol + static_cast<int>(dc);
-            if (m_rawCells[r][c] != rowVals.at(dc)) {
-                m_rawCells[r][c] = rowVals.at(dc);
-                anyChanged = true;
-            }
-        }
-    }
-
-    if (anyChanged) {
-        recalculateAll(true);
-        emit dataChanged(
-            index(startRow, startCol),
-            index(neededRows - 1, neededCols - 1));
-        setModified(true);
-    }
+    m_undoStack->push(new PasteTsvCommand(this, startRow, startCol, std::move(grid), tr("Paste Cells")));
 }
 
 bool SheetModel::parseCheckboxCell(const QString& raw, bool& outChecked)
@@ -503,6 +511,191 @@ bool SheetModel::parseWikilinkCell(const QString& raw, QString& outTarget, QStri
     }
 
     return !outTarget.isEmpty();
+}
+
+void SheetModel::applyRawCellDirect(int row, int col, const QString& newText)
+{
+    if (row < 0 || row >= m_rawCells.size() || col < 0 || col >= m_colCount) {
+        return;
+    }
+
+    if (m_rawCells[row][col] == newText) {
+        return;
+    }
+
+    m_rawCells[row][col] = newText;
+    recalculateAll(true);
+    const QModelIndex idx = index(row, col);
+    emit dataChanged(idx, idx);
+}
+
+void SheetModel::applyRawCellsBatchDirect(const QVector<SheetCellChange>& changes)
+{
+    if (changes.isEmpty()) {
+        return;
+    }
+
+    int minRow = rowCount();
+    int maxRow = -1;
+    int minCol = columnCount();
+    int maxCol = -1;
+    bool anyChanged = false;
+
+    for (const SheetCellChange& ch : changes) {
+        if (ch.row < 0 || ch.row >= m_rawCells.size() || ch.col < 0 || ch.col >= m_colCount) {
+            continue;
+        }
+        if (m_rawCells[ch.row][ch.col] != ch.newValue) {
+            m_rawCells[ch.row][ch.col] = ch.newValue;
+            anyChanged = true;
+            minRow = std::min(minRow, ch.row);
+            maxRow = std::max(maxRow, ch.row);
+            minCol = std::min(minCol, ch.col);
+            maxCol = std::max(maxCol, ch.col);
+        }
+    }
+
+    if (anyChanged) {
+        recalculateAll(true);
+        if (maxRow >= minRow && maxCol >= minCol) {
+            emit dataChanged(index(minRow, minCol), index(maxRow, maxCol));
+        }
+    }
+}
+
+void SheetModel::insertRowDirect(int row, const QVector<QString>& initialValues)
+{
+    const int pos = std::clamp(row, 0, rowCount());
+    const int cols = std::max(1, m_colCount);
+
+    if (m_colCount == 0) {
+        beginInsertColumns(QModelIndex(), 0, cols - 1);
+        m_colCount = cols;
+        endInsertColumns();
+    }
+
+    QVector<QString> newRow(m_colCount);
+    const qsizetype copyCount = std::min(newRow.size(), initialValues.size());
+    for (qsizetype c = 0; c < copyCount; ++c) {
+        newRow[c] = initialValues.at(c);
+    }
+
+    beginInsertRows(QModelIndex(), pos, pos);
+    m_rawCells.insert(pos, std::move(newRow));
+    m_evaluatedCells.insert(pos, QVector<FormulaEvaluator::EvalResult>(m_colCount));
+    endInsertRows();
+
+    recalculateAll(true);
+}
+
+void SheetModel::removeRowDirect(int row, bool allowEmpty)
+{
+    if ((!allowEmpty && rowCount() <= 1) || row < 0 || row >= rowCount()) {
+        return;
+    }
+
+    beginRemoveRows(QModelIndex(), row, row);
+    m_rawCells.removeAt(row);
+    m_evaluatedCells.removeAt(row);
+    endRemoveRows();
+
+    recalculateAll(true);
+}
+
+void SheetModel::insertColumnDirect(int col, const QVector<QString>& initialValues)
+{
+    const int pos = std::clamp(col, 0, columnCount());
+
+    if (rowCount() == 0) {
+        beginInsertRows(QModelIndex(), 0, 0);
+        m_rawCells.append(QVector<QString>(m_colCount));
+        m_evaluatedCells.append(QVector<FormulaEvaluator::EvalResult>(m_colCount));
+        endInsertRows();
+    }
+
+    beginInsertColumns(QModelIndex(), pos, pos);
+    ++m_colCount;
+    for (qsizetype r = 0; r < m_rawCells.size(); ++r) {
+        const QString val = (r < initialValues.size()) ? initialValues.at(r) : QString{};
+        m_rawCells[r].insert(pos, val);
+        m_evaluatedCells[r].insert(pos, FormulaEvaluator::EvalResult{});
+    }
+    endInsertColumns();
+
+    recalculateAll(true);
+}
+
+void SheetModel::removeColumnDirect(int col, bool allowEmpty)
+{
+    if ((!allowEmpty && columnCount() <= 1) || col < 0 || col >= columnCount()) {
+        return;
+    }
+
+    beginRemoveColumns(QModelIndex(), col, col);
+    --m_colCount;
+    for (qsizetype r = 0; r < m_rawCells.size(); ++r) {
+        m_rawCells[r].removeAt(col);
+        m_evaluatedCells[r].removeAt(col);
+    }
+    endRemoveColumns();
+
+    recalculateAll(true);
+}
+
+void SheetModel::expandRowsDirect(int targetRowCount)
+{
+    if (targetRowCount <= rowCount()) {
+        return;
+    }
+    const int oldRows = rowCount();
+    beginInsertRows(QModelIndex(), oldRows, targetRowCount - 1);
+    for (int r = oldRows; r < targetRowCount; ++r) {
+        m_rawCells.append(QVector<QString>(m_colCount));
+        m_evaluatedCells.append(QVector<FormulaEvaluator::EvalResult>(m_colCount));
+    }
+    endInsertRows();
+}
+
+void SheetModel::expandColumnsDirect(int targetColCount)
+{
+    if (targetColCount <= m_colCount) {
+        return;
+    }
+    const int oldCols = m_colCount;
+    beginInsertColumns(QModelIndex(), oldCols, targetColCount - 1);
+    m_colCount = targetColCount;
+    for (qsizetype r = 0; r < m_rawCells.size(); ++r) {
+        m_rawCells[r].resize(m_colCount);
+        m_evaluatedCells[r].resize(m_colCount);
+    }
+    endInsertColumns();
+}
+
+void SheetModel::trimTrailingRowsDirect(int targetRowCount)
+{
+    if (targetRowCount < 0 || targetRowCount >= rowCount()) {
+        return;
+    }
+    beginRemoveRows(QModelIndex(), targetRowCount, rowCount() - 1);
+    m_rawCells.resize(targetRowCount);
+    m_evaluatedCells.resize(targetRowCount);
+    endRemoveRows();
+    recalculateAll(true);
+}
+
+void SheetModel::trimTrailingColumnsDirect(int targetColCount)
+{
+    if (targetColCount < 0 || targetColCount >= m_colCount) {
+        return;
+    }
+    beginRemoveColumns(QModelIndex(), targetColCount, m_colCount - 1);
+    m_colCount = targetColCount;
+    for (qsizetype r = 0; r < m_rawCells.size(); ++r) {
+        m_rawCells[r].resize(m_colCount);
+        m_evaluatedCells[r].resize(m_colCount);
+    }
+    endRemoveColumns();
+    recalculateAll(true);
 }
 
 void SheetModel::recalculateAll(bool emitChanges)
