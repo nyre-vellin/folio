@@ -100,6 +100,11 @@ void GalleryView::setFilterText(const QString& text)
 
 void GalleryView::changeEvent(QEvent* event)
 {
+    static const void* inCall = nullptr;
+    if (inCall == this) return;
+    struct Guard { const void*& p; const void* prev; ~Guard() { p = prev; } } guard{inCall, inCall};
+    inCall = this;
+
     QWidget::changeEvent(event);
     if (event->type() == QEvent::PaletteChange || event->type() == QEvent::ApplicationPaletteChange) {
         m_dirty = true;

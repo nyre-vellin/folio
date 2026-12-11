@@ -270,7 +270,7 @@ bool VaultIndex::isReady() const
 
 bool VaultIndex::openDatabaseForVaultLocked(const QString& canonicalVaultPath)
 {
-    QString cacheDir = QStandardPaths::writableLocation(QStandardPaths::AppCacheLocation);
+    QString cacheDir = QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
     if (cacheDir.isEmpty()) {
         cacheDir = QDir::tempPath() + QStringLiteral("/folio-cache");
     }

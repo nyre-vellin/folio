@@ -318,7 +318,7 @@ bool SheetIO::loadXlsx(const QString& filePath, SheetData& outData, QString* err
                     }
 
                     if (text.isEmpty()) {
-                        const auto val = cell.value();
+                        const auto& val = cell.value();
                         switch (val.type()) {
                         case OpenXLSX::XLValueType::Integer:
                             text = QString::number(val.get<std::int64_t>());

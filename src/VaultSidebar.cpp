@@ -788,6 +788,11 @@ void VaultSidebar::refreshTrashCount()
 
 void VaultSidebar::changeEvent(QEvent* event)
 {
+    static const void* inCall = nullptr;
+    if (inCall == this) return;
+    struct Guard { const void*& p; const void* prev; ~Guard() { p = prev; } } guard{inCall, inCall};
+    inCall = this;
+
     QWidget::changeEvent(event);
     if (event->type() == QEvent::PaletteChange || event->type() == QEvent::ApplicationPaletteChange) {
         applyNotionStyles();
@@ -1068,6 +1073,11 @@ void VaultSidebar::toggleFavoriteForFile(const QString& filePath)
 
 void VaultSidebar::applyNotionStyles()
 {
+    static bool inApply = false;
+    if (inApply) return;
+    inApply = true;
+    struct Guard { bool& f; ~Guard() { f = false; } } guard{inApply};
+
     const NotionPalette np = NotionTheme::paletteFor(palette());
 
     setStyleSheet(QStringLiteral("#VaultSidebar { background-color: %1; }").arg(np.sidebarBg.name()));

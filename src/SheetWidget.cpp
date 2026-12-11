@@ -560,7 +560,7 @@ bool SheetWidget::eventFilter(QObject* watched, QEvent* event)
             return true;
         }
         if (keyEvent->key() == Qt::Key_Delete || keyEvent->key() == Qt::Key_Backspace) {
-            if (m_tableView->state() != QAbstractItemView::EditingState) {
+            if (!m_tableView->viewport()->isAncestorOf(m_tableView->focusWidget())) {
                 deleteSelectedCells();
                 return true;
             }
@@ -571,6 +571,11 @@ bool SheetWidget::eventFilter(QObject* watched, QEvent* event)
 
 void SheetWidget::changeEvent(QEvent* event)
 {
+    static const void* inCall = nullptr;
+    if (inCall == this) return;
+    struct Guard { const void*& p; const void* prev; ~Guard() { p = prev; } } guard{inCall, inCall};
+    inCall = this;
+
     QWidget::changeEvent(event);
     if (event->type() == QEvent::PaletteChange || event->type() == QEvent::ApplicationPaletteChange) {
         applyNotionStyles();

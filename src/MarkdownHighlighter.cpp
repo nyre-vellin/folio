@@ -1101,6 +1101,11 @@ void MarkdownEditor::focusOutEvent(QFocusEvent* event)
 
 void MarkdownEditor::changeEvent(QEvent* event)
 {
+    static const void* inCall = nullptr;
+    if (inCall == this) return;
+    struct Guard { const void*& p; const void* prev; ~Guard() { p = prev; } } guard{inCall, inCall};
+    inCall = this;
+
     QPlainTextEdit::changeEvent(event);
     if (event->type() == QEvent::PaletteChange || event->type() == QEvent::ApplicationPaletteChange) {
         applyNotionEditorStyle();
