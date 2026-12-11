@@ -1,5 +1,7 @@
 #include "VaultIndex.h"
 
+#include "SheetIO.h"
+
 #include <sqlite3.h>
 
 #include <QCryptographicHash>
@@ -98,6 +100,53 @@ bool isPathInHiddenDirectory(const QString& relPath)
         }
     }
     return false;
+}
+
+QString indexedTitleForFile(const QFileInfo& info)
+{
+    if (SheetIO::isSheetFile(info.fileName())) {
+        return info.fileName();
+    }
+    return info.completeBaseName();
+}
+
+bool readIndexableContent(const QFileInfo& info, const QString& filePath, QString& outContent)
+{
+    const QString fileName = info.fileName();
+    if (fileName.endsWith(QStringLiteral(".md"), Qt::CaseInsensitive)) {
+        QFile file(filePath);
+        if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
+            return false;
+        }
+        outContent = QString::fromUtf8(file.readAll());
+        file.close();
+        return true;
+    }
+
+    if (SheetIO::isCsvFile(fileName)) {
+        outContent = SheetIO::extractCsvTextForIndex(filePath);
+        return true;
+    }
+
+    if (SheetIO::isXlsxFile(fileName)) {
+        // Index .xlsx workbooks by filename/title with zero ZIP overhead during scans.
+        outContent.clear();
+        return true;
+    }
+
+    return false;
+}
+
+QString stripKnownExtension(QString path)
+{
+    if (path.endsWith(QStringLiteral(".xlsx"), Qt::CaseInsensitive)) {
+        path.chop(5);
+    } else if (path.endsWith(QStringLiteral(".csv"), Qt::CaseInsensitive)) {
+        path.chop(4);
+    } else if (path.endsWith(QStringLiteral(".md"), Qt::CaseInsensitive)) {
+        path.chop(3);
+    }
+    return path;
 }
 
 struct DiskNoteRecord {
@@ -399,7 +448,7 @@ void VaultIndex::indexSingleFile(const QString& absFilePath)
         return;
     }
 
-    if (!info.fileName().endsWith(QStringLiteral(".md"), Qt::CaseInsensitive)) {
+    if (!isSupportedVaultFile(info.fileName())) {
         return;
     }
 
@@ -409,14 +458,12 @@ void VaultIndex::indexSingleFile(const QString& absFilePath)
         return;
     }
 
-    QFile file(canonicalFile);
-    if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
+    QString content;
+    if (!readIndexableContent(info, canonicalFile, content)) {
         return;
     }
-    const QString content = QString::fromUtf8(file.readAll());
-    file.close();
 
-    const QString title = info.completeBaseName();
+    const QString title = indexedTitleForFile(info);
     const qint64 mtimeMs = info.lastModified().toMSecsSinceEpoch();
 
     bool changed = false;
@@ -573,7 +620,7 @@ void VaultIndex::runIncrementalScanAsync()
             }
         }
 
-        // Step 2: Walk disk off the GUI thread to detect new, modified, or deleted notes.
+        // Step 2: Walk disk off the GUI thread to detect new, modified, or deleted files.
         QStringList discoveredDirs;
         discoveredDirs.append(vaultToScan);
         QStringList discoveredFiles;
@@ -604,7 +651,7 @@ void VaultIndex::runIncrementalScanAsync()
                 continue;
             }
 
-            if (!info.fileName().endsWith(QStringLiteral(".md"), Qt::CaseInsensitive)) {
+            if (!isSupportedVaultFile(info.fileName())) {
                 continue;
             }
             if (isPathInHiddenDirectory(relPath)) {
@@ -622,16 +669,16 @@ void VaultIndex::runIncrementalScanAsync()
                 continue;
             }
 
-            QFile file(entryPath);
-            if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
+            QString content;
+            if (!readIndexableContent(info, entryPath, content)) {
                 continue;
             }
 
             DiskNoteRecord rec;
             rec.relPath = relPath;
-            rec.title = info.completeBaseName();
+            rec.title = indexedTitleForFile(info);
             rec.mtimeMs = mtimeMs;
-            rec.content = QString::fromUtf8(file.readAll());
+            rec.content = std::move(content);
             toUpsert.append(std::move(rec));
         }
 
@@ -713,7 +760,7 @@ QVector<VaultIndex::SearchResult> VaultIndex::search(const QString& query, int l
     const QDir vaultDir(m_vaultPath);
     const QString trimmed = query.trimmed();
 
-    // Empty query: show most recently modified notes for instant Quick Switcher access.
+    // Empty query: show most recently modified notes and spreadsheets.
     if (trimmed.isEmpty()) {
         SqliteStmt stmt;
         if (stmt.prepare(m_db, "SELECT rel_path, title FROM notes ORDER BY mtime DESC LIMIT ?1;")) {
@@ -788,7 +835,7 @@ QVector<VaultIndex::SearchResult> VaultIndex::search(const QString& query, int l
         }
     }
 
-    // Tier 3: SQLite FTS5 content matches with BM25 ranking and matched snippet.
+    // Tier 3: SQLite FTS5 content matches (Markdown text & CSV cells) with BM25 ranking.
     if (results.size() < limit) {
         const QString ftsQuery = buildFtsQuery(trimmed);
         if (!ftsQuery.isEmpty()) {
@@ -832,6 +879,7 @@ bool VaultIndex::hasExactTitleMatch(const QString& title) const
     QString normalized = title.trimmed();
     if (normalized.endsWith(QStringLiteral(".md"), Qt::CaseInsensitive)) {
         normalized.chop(3);
+        normalized = normalized.trimmed();
     }
     if (normalized.isEmpty()) {
         return false;
@@ -843,7 +891,9 @@ bool VaultIndex::hasExactTitleMatch(const QString& title) const
     }
 
     SqliteStmt stmt;
-    if (!stmt.prepare(m_db, "SELECT 1 FROM notes WHERE title = ?1 COLLATE NOCASE LIMIT 1;")) {
+    if (!stmt.prepare(
+            m_db,
+            "SELECT 1 FROM notes WHERE title = ?1 COLLATE NOCASE OR rel_path = ?1 COLLATE NOCASE LIMIT 1;")) {
         return false;
     }
     stmt.bindText(1, normalized);
@@ -864,13 +914,55 @@ QString VaultIndex::resolveWikilinkTarget(const QString& targetTitle) const
 
     const QDir vaultDir(m_vaultPath);
 
-    // 1. Check direct relative path match (e.g., [[folder/Note]] or [[Note.md]]).
-    {
-        QString relCandidate = cleaned;
-        if (!relCandidate.endsWith(QStringLiteral(".md"), Qt::CaseInsensitive)) {
-            relCandidate.append(QStringLiteral(".md"));
+    // Explicit sheet targets such as [[Budget.xlsx]], [[finance/Budget.xlsx]], or [[Tasks.csv]].
+    if (SheetIO::isSheetFile(cleaned)) {
+        // 1a. Exact relative path match.
+        {
+            SqliteStmt stmt;
+            if (stmt.prepare(m_db, "SELECT rel_path FROM notes WHERE rel_path = ?1 COLLATE NOCASE LIMIT 1;")) {
+                stmt.bindText(1, cleaned);
+                if (sqlite3_step(stmt.handle) == SQLITE_ROW) {
+                    return vaultDir.filePath(stmt.columnText(0));
+                }
+            }
         }
 
+        // 1b. Title (filename) match anywhere in the vault, preferring shallowest path.
+        {
+            SqliteStmt stmt;
+            if (stmt.prepare(
+                    m_db,
+                    "SELECT rel_path FROM notes "
+                    "WHERE title = ?1 COLLATE NOCASE "
+                    "ORDER BY LENGTH(rel_path) ASC LIMIT 1;")) {
+                stmt.bindText(1, cleaned);
+                if (sqlite3_step(stmt.handle) == SQLITE_ROW) {
+                    return vaultDir.filePath(stmt.columnText(0));
+                }
+            }
+        }
+
+        // 1c. Suffix relative path match (e.g., [[sub/Budget.xlsx]]).
+        {
+            SqliteStmt stmt;
+            if (stmt.prepare(
+                    m_db,
+                    "SELECT rel_path FROM notes "
+                    "WHERE rel_path LIKE ?1 ESCAPE '\\' COLLATE NOCASE "
+                    "ORDER BY LENGTH(rel_path) ASC LIMIT 1;")) {
+                stmt.bindText(1, QStringLiteral("%/") + escapeLikePattern(cleaned));
+                if (sqlite3_step(stmt.handle) == SQLITE_ROW) {
+                    return vaultDir.filePath(stmt.columnText(0));
+                }
+            }
+        }
+
+        return {};
+    }
+
+    // 1. Direct relative path match for Markdown notes (e.g., [[folder/Note]] or [[Note.md]]).
+    {
+        const QString relCandidate = cleaned + QStringLiteral(".md");
         SqliteStmt stmt;
         if (stmt.prepare(m_db, "SELECT rel_path FROM notes WHERE rel_path = ?1 COLLATE NOCASE LIMIT 1;")) {
             stmt.bindText(1, relCandidate);
@@ -880,20 +972,30 @@ QString VaultIndex::resolveWikilinkTarget(const QString& targetTitle) const
         }
     }
 
-    // 2. Check case-insensitive note title match (preferring shallowest path on ties).
+    // 2. Case-insensitive Markdown note title match (preferring shallowest path on ties).
     {
-        QString titleCandidate = cleaned;
-        if (titleCandidate.endsWith(QStringLiteral(".md"), Qt::CaseInsensitive)) {
-            titleCandidate.chop(3);
-        }
-
         SqliteStmt stmt;
         if (stmt.prepare(
                 m_db,
                 "SELECT rel_path FROM notes "
                 "WHERE title = ?1 COLLATE NOCASE "
                 "ORDER BY LENGTH(rel_path) ASC LIMIT 1;")) {
-            stmt.bindText(1, titleCandidate);
+            stmt.bindText(1, cleaned);
+            if (sqlite3_step(stmt.handle) == SQLITE_ROW) {
+                return vaultDir.filePath(stmt.columnText(0));
+            }
+        }
+    }
+
+    // 3. Fallback: match a sheet with matching base name (e.g., [[Budget]] -> Budget.xlsx / Budget.csv).
+    for (const QString& ext : {QStringLiteral(".xlsx"), QStringLiteral(".csv")}) {
+        SqliteStmt stmt;
+        if (stmt.prepare(
+                m_db,
+                "SELECT rel_path FROM notes "
+                "WHERE title = ?1 COLLATE NOCASE OR rel_path = ?1 COLLATE NOCASE "
+                "ORDER BY LENGTH(rel_path) ASC LIMIT 1;")) {
+            stmt.bindText(1, cleaned + ext);
             if (sqlite3_step(stmt.handle) == SQLITE_ROW) {
                 return vaultDir.filePath(stmt.columnText(0));
             }
@@ -918,12 +1020,9 @@ QVector<VaultIndex::BacklinkItem> VaultIndex::backlinksForNote(const QString& no
     const QDir vaultDir(m_vaultPath);
     const QFileInfo info(noteAbsPath);
     const QString relPath = vaultDir.relativeFilePath(info.canonicalFilePath());
-    const QString title = info.completeBaseName();
-
-    QString relNoExt = relPath;
-    if (relNoExt.endsWith(QStringLiteral(".md"), Qt::CaseInsensitive)) {
-        relNoExt.chop(3);
-    }
+    const QString baseTitle = info.completeBaseName();
+    const QString fileName = info.fileName();
+    const QString relNoExt = stripKnownExtension(relPath);
 
     SqliteStmt stmt;
     if (!stmt.prepare(
@@ -933,16 +1032,18 @@ QVector<VaultIndex::BacklinkItem> VaultIndex::backlinksForNote(const QString& no
             "JOIN notes n ON n.rel_path = l.source_path "
             "WHERE (l.target_title = ?1 COLLATE NOCASE "
             "       OR l.target_title = ?2 COLLATE NOCASE "
-            "       OR l.target_title = ?3 COLLATE NOCASE) "
-            "  AND l.source_path != ?4 "
+            "       OR l.target_title = ?3 COLLATE NOCASE "
+            "       OR l.target_title = ?4 COLLATE NOCASE) "
+            "  AND l.source_path != ?5 "
             "ORDER BY n.title COLLATE NOCASE ASC;")) {
         return items;
     }
 
-    stmt.bindText(1, title);
-    stmt.bindText(2, relNoExt);
-    stmt.bindText(3, relPath);
+    stmt.bindText(1, baseTitle);
+    stmt.bindText(2, fileName);
+    stmt.bindText(3, relNoExt);
     stmt.bindText(4, relPath);
+    stmt.bindText(5, relPath);
 
     while (sqlite3_step(stmt.handle) == SQLITE_ROW) {
         BacklinkItem item;
@@ -1087,6 +1188,13 @@ QString VaultIndex::normalizeTargetTitle(const QString& rawTarget)
     }
     if (target.endsWith(QStringLiteral(".md"), Qt::CaseInsensitive)) {
         target.chop(3);
+        target = target.trimmed();
     }
     return target;
+}
+
+bool VaultIndex::isSupportedVaultFile(const QString& fileName)
+{
+    return fileName.endsWith(QStringLiteral(".md"), Qt::CaseInsensitive)
+        || SheetIO::isSheetFile(fileName);
 }

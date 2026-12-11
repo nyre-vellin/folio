@@ -83,6 +83,7 @@ private:
     [[nodiscard]] static QString buildFtsQuery(const QString& rawQuery);
     [[nodiscard]] static QString escapeLikePattern(const QString& input);
     [[nodiscard]] static QString normalizeTargetTitle(const QString& rawTarget);
+    [[nodiscard]] static bool isSupportedVaultFile(const QString& fileName);
 
     mutable std::mutex m_mutex;
     sqlite3* m_db{nullptr};

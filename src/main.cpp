@@ -12,7 +12,7 @@ int main(int argc, char* argv[])
     QCoreApplication::setOrganizationName(QStringLiteral("FolioPKM"));
     QCoreApplication::setOrganizationDomain(QStringLiteral("foliopkm.local"));
     QCoreApplication::setApplicationName(QStringLiteral("Folio"));
-    QCoreApplication::setApplicationVersion(QStringLiteral("0.1.0"));
+    QCoreApplication::setApplicationVersion(QStringLiteral("0.3.0"));
     QGuiApplication::setDesktopFileName(QStringLiteral("folio"));
 
     QCommandLineParser parser;
@@ -22,7 +22,7 @@ int main(int argc, char* argv[])
     parser.addVersionOption();
     parser.addPositionalArgument(
         QStringLiteral("path"),
-        QStringLiteral("Optional vault directory or Markdown file to open on startup."));
+        QStringLiteral("Optional vault directory, Markdown note, or spreadsheet (.csv/.xlsx) to open on startup."));
     parser.process(app);
 
     MainWindow window;

@@ -1,5 +1,7 @@
 #include "VaultSidebar.h"
 
+#include "SheetIO.h"
+
 #include <QAction>
 #include <QDir>
 #include <QFileDialog>
@@ -54,7 +56,7 @@ VaultSidebar::VaultSidebar(QWidget* parent)
     emptyLayout->addStretch(1);
 
     auto* emptyLabel = new QLabel(
-        tr("Open a local folder to browse and create Markdown notes."),
+        tr("Open a local folder to browse and create Markdown notes and spreadsheets."),
         emptyPage);
     emptyLabel->setWordWrap(true);
     emptyLabel->setAlignment(Qt::AlignCenter);
@@ -67,10 +69,11 @@ VaultSidebar::VaultSidebar(QWidget* parent)
 
     m_stack->addWidget(emptyPage);
 
-    // Page 1: QTreeView backed by QFileSystemModel showing only folders and .md files.
+    // Page 1: QTreeView backed by QFileSystemModel showing folders, .md, .csv, and .xlsx files.
     m_model = new QFileSystemModel(this);
     m_model->setFilter(QDir::AllDirs | QDir::Files | QDir::NoDotAndDotDot);
-    m_model->setNameFilters(QStringList{QStringLiteral("*.md")});
+    m_model->setNameFilters(
+        QStringList{QStringLiteral("*.md"), QStringLiteral("*.csv"), QStringLiteral("*.xlsx")});
     m_model->setNameFilterDisables(false);
 
     m_treeView = new QTreeView(m_stack);
@@ -335,7 +338,7 @@ void VaultSidebar::selectFile(const QString& filePath)
         return;
     }
 
-    // Expand ancestor directories inside the vault so the selected note is visible.
+    // Expand ancestor directories inside the vault so the selected file is visible.
     QModelIndex ancestor = idx.parent();
     const QModelIndex rootIdx = m_treeView->rootIndex();
     while (ancestor.isValid() && ancestor != rootIdx) {
@@ -350,12 +353,12 @@ void VaultSidebar::selectFile(const QString& filePath)
 
 void VaultSidebar::onTreeClicked(const QModelIndex& index)
 {
-    emitIfMarkdownFile(index);
+    emitIfSupportedFile(index);
 }
 
 void VaultSidebar::onTreeActivated(const QModelIndex& index)
 {
-    emitIfMarkdownFile(index);
+    emitIfSupportedFile(index);
 }
 
 void VaultSidebar::onCustomContextMenuRequested(const QPoint& pos)
@@ -373,11 +376,17 @@ void VaultSidebar::onCustomContextMenuRequested(const QPoint& pos)
 
     QMenu menu(this);
     QAction* newNoteAction = menu.addAction(tr("New Note Here..."));
-    QAction* newFromTemplateAction = menu.addAction(tr("New from Template Here..."));
+    QAction* newFromTemplateAction = menu.addAction(tr("New Note from Template Here..."));
+    QAction* newSheetFromTemplateAction = menu.addAction(tr("New Sheet from Template Here..."));
+    menu.addSeparator();
     QAction* newFolderAction = menu.addAction(tr("New Folder Here..."));
 
     connect(newNoteAction, &QAction::triggered, this, &VaultSidebar::createNewNote);
     connect(newFromTemplateAction, &QAction::triggered, this, &VaultSidebar::newFromTemplateRequested);
+    connect(newSheetFromTemplateAction,
+            &QAction::triggered,
+            this,
+            &VaultSidebar::newSheetFromTemplateRequested);
     connect(newFolderAction, &QAction::triggered, this, &VaultSidebar::createNewFolder);
 
     menu.exec(m_treeView->viewport()->mapToGlobal(pos));
@@ -391,14 +400,14 @@ bool VaultSidebar::isValidEntryName(const QString& name)
     return !name.contains(QLatin1Char('/')) && !name.contains(QLatin1Char('\\'));
 }
 
-void VaultSidebar::emitIfMarkdownFile(const QModelIndex& index)
+void VaultSidebar::emitIfSupportedFile(const QModelIndex& index)
 {
     if (!index.isValid() || m_model->isDir(index)) {
         return;
     }
 
     const QString path = m_model->filePath(index);
-    if (path.endsWith(QStringLiteral(".md"), Qt::CaseInsensitive)) {
+    if (path.endsWith(QStringLiteral(".md"), Qt::CaseInsensitive) || SheetIO::isSheetFile(path)) {
         emit fileSelected(path);
     }
 }

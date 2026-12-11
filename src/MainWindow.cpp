@@ -3,6 +3,8 @@
 #include "BacklinksPanel.h"
 #include "MarkdownHighlighter.h"
 #include "QuickSwitcherDialog.h"
+#include "SheetIO.h"
+#include "SheetWidget.h"
 #include "TemplateManager.h"
 #include "VaultIndex.h"
 #include "VaultSidebar.h"
@@ -25,6 +27,7 @@
 #include <QSignalBlocker>
 #include <QSizePolicy>
 #include <QSplitter>
+#include <QStackedWidget>
 #include <QStatusBar>
 #include <QStyle>
 #include <QTextBrowser>
@@ -42,19 +45,19 @@ namespace {
 constexpr auto kSettingsGeometryKey = "window/geometry";
 constexpr auto kSettingsMainSplitterKey = "window/mainSplitter";
 
-bool isValidNoteTitle(const QString& title)
+bool isValidFileName(const QString& name)
 {
-    if (title.isEmpty() || title == QStringLiteral(".") || title == QStringLiteral("..")) {
+    if (name.isEmpty() || name == QStringLiteral(".") || name == QStringLiteral("..")) {
         return false;
     }
-    return !title.contains(QLatin1Char('/')) && !title.contains(QLatin1Char('\\'));
+    return !name.contains(QLatin1Char('/')) && !name.contains(QLatin1Char('\\'));
 }
 } // namespace
 
 MainWindow::MainWindow(QWidget* parent)
     : QMainWindow(parent)
 {
-    resize(1220, 780);
+    resize(1260, 800);
 
     m_vaultIndex = new VaultIndex(this);
     connect(m_vaultIndex, &VaultIndex::indexUpdated, this, &MainWindow::refreshBacklinksIfVisible);
@@ -86,8 +89,15 @@ void MainWindow::setupCentralWorkspace()
     connect(m_sidebar, &VaultSidebar::fileSelected, this, &MainWindow::onFileSelected);
     connect(m_sidebar, &VaultSidebar::noteCreated, this, &MainWindow::onNoteCreatedInSidebar);
     connect(m_sidebar, &VaultSidebar::newFromTemplateRequested, this, &MainWindow::createNoteFromTemplate);
+    connect(m_sidebar,
+            &VaultSidebar::newSheetFromTemplateRequested,
+            this,
+            &MainWindow::createSheetFromTemplate);
 
-    m_editorPreviewSplitter = new QSplitter(Qt::Horizontal, m_mainSplitter);
+    // Multi-view workspace stack: index 0 = Markdown editor/preview, index 1 = SheetWidget.
+    m_workspaceStack = new QStackedWidget(m_mainSplitter);
+
+    m_editorPreviewSplitter = new QSplitter(Qt::Horizontal, m_workspaceStack);
     m_editorPreviewSplitter->setChildrenCollapsible(false);
 
     m_editor = new MarkdownEditor(m_editorPreviewSplitter);
@@ -117,11 +127,21 @@ void MainWindow::setupCentralWorkspace()
     m_editorPreviewSplitter->setStretchFactor(0, 1);
     m_editorPreviewSplitter->setStretchFactor(1, 1);
 
+    m_sheetWidget = new SheetWidget(m_workspaceStack);
+    connect(m_sheetWidget, &SheetWidget::modifiedChanged, this, &MainWindow::onSheetModificationChanged);
+    connect(m_sheetWidget, &SheetWidget::wikilinkActivated, this, &MainWindow::openOrCreateWikilink);
+    connect(m_sheetWidget, &SheetWidget::activeCellChanged, this, &MainWindow::onSheetActiveCellChanged);
+    connect(m_sheetWidget, &SheetWidget::fileReloadedFromDisk, this, &MainWindow::onSheetReloadedFromDisk);
+
+    m_workspaceStack->addWidget(m_editorPreviewSplitter); // index 0
+    m_workspaceStack->addWidget(m_sheetWidget);           // index 1
+    m_workspaceStack->setCurrentIndex(0);
+
     m_mainSplitter->addWidget(m_sidebar);
-    m_mainSplitter->addWidget(m_editorPreviewSplitter);
+    m_mainSplitter->addWidget(m_workspaceStack);
     m_mainSplitter->setStretchFactor(0, 0);
     m_mainSplitter->setStretchFactor(1, 1);
-    m_mainSplitter->setSizes({240, 980});
+    m_mainSplitter->setSizes({240, 1020});
 
     setCentralWidget(m_mainSplitter);
 }
@@ -151,7 +171,7 @@ void MainWindow::setupActionsAndToolbar()
         tr("Open Vault"),
         this);
     m_openVaultAction->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_O));
-    m_openVaultAction->setStatusTip(tr("Choose a local folder as your Markdown vault"));
+    m_openVaultAction->setStatusTip(tr("Choose a local folder as your knowledge vault"));
     connect(m_openVaultAction, &QAction::triggered, m_sidebar, &VaultSidebar::openVaultDialog);
 
     m_newNoteAction = new QAction(
@@ -170,6 +190,15 @@ void MainWindow::setupActionsAndToolbar()
     m_newFromTemplateAction->setStatusTip(tr("Create a new note from a template in _templates/ (Ctrl+Shift+N)"));
     connect(m_newFromTemplateAction, &QAction::triggered, this, &MainWindow::createNoteFromTemplate);
 
+    m_newSheetFromTemplateAction = new QAction(
+        iconWithFallback(QStringLiteral("x-office-spreadsheet"), QStyle::SP_FileDialogDetailedView),
+        tr("New Sheet"),
+        this);
+    m_newSheetFromTemplateAction->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_T));
+    m_newSheetFromTemplateAction->setStatusTip(
+        tr("Create a new .xlsx or .csv sheet from a template in _templates/ (Ctrl+Shift+T)"));
+    connect(m_newSheetFromTemplateAction, &QAction::triggered, this, &MainWindow::createSheetFromTemplate);
+
     m_newFolderAction = new QAction(
         iconWithFallback(QStringLiteral("folder-new"), QStyle::SP_FileDialogNewFolder),
         tr("New Folder"),
@@ -183,7 +212,7 @@ void MainWindow::setupActionsAndToolbar()
         tr("Save"),
         this);
     m_saveAction->setShortcut(QKeySequence::Save);
-    m_saveAction->setStatusTip(tr("Save the active Markdown note to disk"));
+    m_saveAction->setStatusTip(tr("Save the active note or spreadsheet to disk (Ctrl+S)"));
     connect(m_saveAction, &QAction::triggered, this, &MainWindow::saveCurrentFile);
 
     m_quickSwitcherAction = new QAction(
@@ -225,6 +254,7 @@ void MainWindow::setupActionsAndToolbar()
     toolbar->addSeparator();
     toolbar->addAction(m_newNoteAction);
     toolbar->addAction(m_newFromTemplateAction);
+    toolbar->addAction(m_newSheetFromTemplateAction);
     toolbar->addAction(m_newFolderAction);
     toolbar->addSeparator();
     toolbar->addAction(m_saveAction);
@@ -243,6 +273,7 @@ void MainWindow::setupActionsAndToolbar()
     fileMenu->addSeparator();
     fileMenu->addAction(m_newNoteAction);
     fileMenu->addAction(m_newFromTemplateAction);
+    fileMenu->addAction(m_newSheetFromTemplateAction);
     fileMenu->addAction(m_newFolderAction);
     fileMenu->addSeparator();
     fileMenu->addAction(m_saveAction);
@@ -260,7 +291,7 @@ void MainWindow::setupActionsAndToolbar()
 
 void MainWindow::setupStatusBar()
 {
-    m_pathStatusLabel = new QLabel(tr("No note open"), this);
+    m_pathStatusLabel = new QLabel(tr("No document open"), this);
     m_cursorStatusLabel = new QLabel(QStringLiteral("Ln 1, Col 1"), this);
 
     statusBar()->addWidget(m_pathStatusLabel, 1);
@@ -285,7 +316,11 @@ void MainWindow::openNotePath(const QString& filePath)
 
     const QString canonicalPath = info.canonicalFilePath();
     if (canonicalPath == m_currentFilePath) {
-        m_editor->setFocus();
+        if (m_activeKind == ActiveDocumentKind::Sheet) {
+            m_sheetWidget->setFocus();
+        } else {
+            m_editor->setFocus();
+        }
         return;
     }
 
@@ -293,6 +328,44 @@ void MainWindow::openNotePath(const QString& filePath)
         if (!m_currentFilePath.isEmpty()) {
             m_sidebar->selectFile(m_currentFilePath);
         }
+        return;
+    }
+
+    if (SheetIO::isSheetFile(canonicalPath)) {
+        m_isLoadingFile = true;
+        m_previewDebounceTimer->stop();
+        QString err;
+        const bool loaded = m_sheetWidget->loadFile(canonicalPath, &err);
+        m_isLoadingFile = false;
+
+        if (!loaded) {
+            QMessageBox::critical(this, tr("Could Not Open Sheet"), err);
+            return;
+        }
+
+        // Clear any discarded dirty flag on the inactive Markdown document.
+        if (m_editor->document()->isModified()) {
+            const QSignalBlocker docBlocker(m_editor->document());
+            m_editor->document()->setModified(false);
+        }
+
+        m_currentFilePath = canonicalPath;
+        m_activeKind = ActiveDocumentKind::Sheet;
+        m_workspaceStack->setCurrentIndex(1);
+        m_sidebar->selectFile(m_currentFilePath);
+
+        if (m_sidebar->hasOpenVault()) {
+            const QString relative = QDir(m_sidebar->vaultPath()).relativeFilePath(m_currentFilePath);
+            m_pathStatusLabel->setText(relative);
+        } else {
+            m_pathStatusLabel->setText(m_currentFilePath);
+        }
+
+        m_cursorStatusLabel->setText(m_sheetWidget->activeCellSummary());
+        updateActionStates();
+        updateWindowTitle();
+        refreshBacklinksIfVisible();
+        m_sheetWidget->setFocus();
         return;
     }
 
@@ -310,6 +383,9 @@ void MainWindow::openNotePath(const QString& filePath)
 
     m_isLoadingFile = true;
     m_previewDebounceTimer->stop();
+    if (m_activeKind == ActiveDocumentKind::Sheet) {
+        m_sheetWidget->clear();
+    }
     {
         const QSignalBlocker blocker(m_editor);
         m_editor->setReadOnly(false);
@@ -319,6 +395,8 @@ void MainWindow::openNotePath(const QString& filePath)
     m_isLoadingFile = false;
 
     m_currentFilePath = canonicalPath;
+    m_activeKind = ActiveDocumentKind::Markdown;
+    m_workspaceStack->setCurrentIndex(0);
     m_sidebar->selectFile(m_currentFilePath);
 
     if (m_sidebar->hasOpenVault()) {
@@ -332,8 +410,8 @@ void MainWindow::openNotePath(const QString& filePath)
     updateWindowTitle();
     onCursorPositionChanged();
 
-    // Only parse Markdown if the preview pane is currently visible.
-    if (m_preview->isVisible()) {
+    // Only parse Markdown if the preview pane is currently enabled.
+    if (m_previewAction->isChecked()) {
         renderPreviewNow();
     }
 
@@ -356,7 +434,7 @@ void MainWindow::changeEvent(QEvent* event)
 {
     QMainWindow::changeEvent(event);
     if (event->type() == QEvent::PaletteChange || event->type() == QEvent::ApplicationPaletteChange) {
-        if (m_preview && m_preview->isVisible()) {
+        if (m_activeKind == ActiveDocumentKind::Markdown && m_preview && m_preview->isVisible()) {
             renderPreviewNow();
         }
     }
@@ -389,7 +467,7 @@ void MainWindow::onNoteCreatedInSidebar(const QString& filePath)
 
 void MainWindow::onEditorTextChanged()
 {
-    if (m_isLoadingFile) {
+    if (m_isLoadingFile || m_activeKind != ActiveDocumentKind::Markdown) {
         return;
     }
 
@@ -404,7 +482,17 @@ void MainWindow::onEditorTextChanged()
 void MainWindow::onDocumentModificationChanged(bool modified)
 {
     Q_UNUSED(modified);
-    if (m_isLoadingFile) {
+    if (m_isLoadingFile || m_activeKind != ActiveDocumentKind::Markdown) {
+        return;
+    }
+    updateActionStates();
+    updateWindowTitle();
+}
+
+void MainWindow::onSheetModificationChanged(bool modified)
+{
+    Q_UNUSED(modified);
+    if (m_isLoadingFile || m_activeKind != ActiveDocumentKind::Sheet) {
         return;
     }
     updateActionStates();
@@ -413,14 +501,38 @@ void MainWindow::onDocumentModificationChanged(bool modified)
 
 void MainWindow::onCursorPositionChanged()
 {
+    if (m_activeKind == ActiveDocumentKind::Sheet) {
+        return;
+    }
     const QTextCursor cursor = m_editor->textCursor();
     const int line = cursor.blockNumber() + 1;
     const int col = cursor.positionInBlock() + 1;
     m_cursorStatusLabel->setText(QStringLiteral("Ln %1, Col %2").arg(line).arg(col));
 }
 
+void MainWindow::onSheetActiveCellChanged(const QString& summary)
+{
+    if (m_activeKind != ActiveDocumentKind::Sheet) {
+        return;
+    }
+    m_cursorStatusLabel->setText(summary);
+}
+
+void MainWindow::onSheetReloadedFromDisk(const QString& filePath)
+{
+    m_vaultIndex->indexSingleFile(filePath);
+    updateActionStates();
+    updateWindowTitle();
+    refreshBacklinksIfVisible();
+    statusBar()->showMessage(tr("Reloaded %1 from disk").arg(QFileInfo(filePath).fileName()), 3000);
+}
+
 void MainWindow::onPreviewToggled(bool visible)
 {
+    if (m_activeKind == ActiveDocumentKind::Sheet) {
+        return;
+    }
+
     if (visible) {
         m_previewDebounceTimer->stop();
         renderPreviewNow();
@@ -466,6 +578,9 @@ void MainWindow::onBacklinksDockVisibilityChanged(bool visible)
 
 void MainWindow::renderPreviewNow()
 {
+    if (m_activeKind != ActiveDocumentKind::Markdown) {
+        return;
+    }
     const QString html = m_renderer.renderHtml(m_editor->toPlainText(), m_preview->palette());
     m_preview->setHtml(html);
     syncPreviewScroll();
@@ -473,7 +588,7 @@ void MainWindow::renderPreviewNow()
 
 void MainWindow::syncPreviewScroll()
 {
-    if (!m_preview || !m_preview->isVisible()) {
+    if (m_activeKind != ActiveDocumentKind::Markdown || !m_preview || !m_preview->isVisible()) {
         return;
     }
 
@@ -497,7 +612,7 @@ void MainWindow::syncPreviewScroll()
 
 void MainWindow::onPreviewAnchorClicked(const QUrl& url)
 {
-    // Handle [[wikilink]] vault://note/<encoded-target> clicks.
+    // Handle [[wikilink]] vault://note/<encoded-target> clicks (notes and sheets).
     if (url.scheme() == QStringLiteral("vault") && url.host() == QStringLiteral("note")) {
         QString target = url.path(QUrl::FullyDecoded);
         if (target.startsWith(QLatin1Char('/'))) {
@@ -513,19 +628,21 @@ void MainWindow::onPreviewAnchorClicked(const QUrl& url)
         return;
     }
 
-    // Resolve local relative Markdown links within the current note's directory / vault.
+    // Resolve local relative links (.md, .csv, .xlsx) within the current note's directory / vault.
     if (url.isRelative() && !url.path().isEmpty() && !m_currentFilePath.isEmpty()) {
         const QDir noteDir(QFileInfo(m_currentFilePath).absolutePath());
         QString candidatePath = noteDir.filePath(url.path());
         if (!QFileInfo::exists(candidatePath)
-            && !candidatePath.endsWith(QStringLiteral(".md"), Qt::CaseInsensitive)) {
+            && !candidatePath.endsWith(QStringLiteral(".md"), Qt::CaseInsensitive)
+            && !SheetIO::isSheetFile(candidatePath)) {
             candidatePath.append(QStringLiteral(".md"));
         }
 
         const QFileInfo targetInfo(candidatePath);
-        if (targetInfo.exists()
-            && targetInfo.isFile()
-            && targetInfo.fileName().endsWith(QStringLiteral(".md"), Qt::CaseInsensitive)) {
+        const bool supportedFile = targetInfo.fileName().endsWith(QStringLiteral(".md"), Qt::CaseInsensitive)
+            || SheetIO::isSheetFile(targetInfo.fileName());
+
+        if (targetInfo.exists() && targetInfo.isFile() && supportedFile) {
             const QString canonicalTarget = targetInfo.canonicalFilePath();
             const bool insideVault = !m_sidebar->hasOpenVault()
                 || canonicalTarget.startsWith(m_sidebar->vaultPath() + QLatin1Char('/'));
@@ -565,8 +682,23 @@ void MainWindow::openOrCreateWikilink(const QString& rawTarget)
         return;
     }
 
-    if (!isValidNoteTitle(target)) {
+    if (!isValidFileName(target)) {
         statusBar()->showMessage(tr("Invalid wikilink target: %1").arg(target), 4000);
+        return;
+    }
+
+    if (SheetIO::isSheetFile(target)) {
+        const QMessageBox::StandardButton choice = QMessageBox::question(
+            this,
+            tr("Create Linked Sheet"),
+            tr("Spreadsheet \"%1\" does not exist in this vault.\nCreate \"%1\" in the vault root and open it?")
+                .arg(target),
+            QMessageBox::Yes | QMessageBox::No,
+            QMessageBox::Yes);
+
+        if (choice == QMessageBox::Yes) {
+            createAndOpenSheet(m_sidebar->vaultPath(), target);
+        }
         return;
     }
 
@@ -589,7 +721,7 @@ void MainWindow::openQuickSwitcher()
         QMessageBox::information(
             this,
             tr("No Vault Open"),
-            tr("Open a local vault folder before searching notes."));
+            tr("Open a local vault folder before searching notes and sheets."));
         return;
     }
 
@@ -603,7 +735,11 @@ void MainWindow::openQuickSwitcher()
         openNotePath(dialog.selectedFilePath());
         break;
     case QuickSwitcherDialog::Action::CreateNew:
-        createAndOpenNote(m_sidebar->vaultPath(), dialog.newNoteTitle());
+        if (SheetIO::isSheetFile(dialog.newNoteTitle())) {
+            createAndOpenSheet(m_sidebar->vaultPath(), dialog.newNoteTitle());
+        } else {
+            createAndOpenNote(m_sidebar->vaultPath(), dialog.newNoteTitle());
+        }
         break;
     case QuickSwitcherDialog::Action::None:
         break;
@@ -635,6 +771,31 @@ void MainWindow::createNoteFromTemplate()
     openNotePath(createdPath);
 }
 
+void MainWindow::createSheetFromTemplate()
+{
+    if (!m_sidebar->hasOpenVault()) {
+        QMessageBox::information(
+            this,
+            tr("No Vault Open"),
+            tr("Please open a vault folder before creating a sheet from a template."));
+        return;
+    }
+
+    const QString createdPath = TemplateManager::createSheetFromTemplateDialog(
+        this,
+        m_sidebar->vaultPath(),
+        m_sidebar->targetDirectory());
+
+    if (createdPath.isEmpty()) {
+        return;
+    }
+
+    m_vaultIndex->indexSingleFile(createdPath);
+    m_vaultIndex->scheduleIncrementalRescan();
+    m_sidebar->selectFile(createdPath);
+    openNotePath(createdPath);
+}
+
 void MainWindow::refreshBacklinksIfVisible()
 {
     if (!m_backlinksPanel || !m_backlinksPanel->isVisible()) {
@@ -646,9 +807,13 @@ void MainWindow::refreshBacklinksIfVisible()
         return;
     }
 
-    const QString noteTitle = QFileInfo(m_currentFilePath).completeBaseName();
+    const QFileInfo info(m_currentFilePath);
+    const QString displayTitle = SheetIO::isSheetFile(info.fileName())
+        ? info.fileName()
+        : info.completeBaseName();
+
     const QVector<VaultIndex::BacklinkItem> items = m_vaultIndex->backlinksForNote(m_currentFilePath);
-    m_backlinksPanel->setBacklinks(noteTitle, items);
+    m_backlinksPanel->setBacklinks(displayTitle, items);
 }
 
 bool MainWindow::saveCurrentFile()
@@ -657,28 +822,45 @@ bool MainWindow::saveCurrentFile()
         return false;
     }
 
-    QSaveFile file(m_currentFilePath);
-    if (!file.open(QIODevice::WriteOnly | QIODevice::Text)) {
-        QMessageBox::critical(
-            this,
-            tr("Could Not Save Note"),
-            tr("Failed to open \"%1\" for writing: %2").arg(m_currentFilePath, file.errorString()));
-        return false;
+    if (m_activeKind == ActiveDocumentKind::Sheet) {
+        QString err;
+        if (!m_sheetWidget->saveFile(&err)) {
+            QMessageBox::critical(this, tr("Could Not Save Sheet"), err);
+            return false;
+        }
+        m_vaultIndex->indexSingleFile(m_currentFilePath);
+        updateActionStates();
+        updateWindowTitle();
+        statusBar()->showMessage(tr("Saved %1").arg(QFileInfo(m_currentFilePath).fileName()), 2500);
+        return true;
     }
 
-    const QByteArray utf8 = m_editor->toPlainText().toUtf8();
-    if (file.write(utf8) != utf8.size() || !file.commit()) {
-        QMessageBox::critical(
-            this,
-            tr("Could Not Save Note"),
-            tr("Failed to save \"%1\": %2").arg(m_currentFilePath, file.errorString()));
-        return false;
+    if (m_activeKind == ActiveDocumentKind::Markdown) {
+        QSaveFile file(m_currentFilePath);
+        if (!file.open(QIODevice::WriteOnly | QIODevice::Text)) {
+            QMessageBox::critical(
+                this,
+                tr("Could Not Save Note"),
+                tr("Failed to open \"%1\" for writing: %2").arg(m_currentFilePath, file.errorString()));
+            return false;
+        }
+
+        const QByteArray utf8 = m_editor->toPlainText().toUtf8();
+        if (file.write(utf8) != utf8.size() || !file.commit()) {
+            QMessageBox::critical(
+                this,
+                tr("Could Not Save Note"),
+                tr("Failed to save \"%1\": %2").arg(m_currentFilePath, file.errorString()));
+            return false;
+        }
+
+        m_editor->document()->setModified(false);
+        m_vaultIndex->indexSingleFile(m_currentFilePath);
+        statusBar()->showMessage(tr("Saved %1").arg(QFileInfo(m_currentFilePath).fileName()), 2500);
+        return true;
     }
 
-    m_editor->document()->setModified(false);
-    m_vaultIndex->indexSingleFile(m_currentFilePath);
-    statusBar()->showMessage(tr("Saved %1").arg(QFileInfo(m_currentFilePath).fileName()), 2500);
-    return true;
+    return false;
 }
 
 bool MainWindow::createAndOpenNote(const QString& dirPath, const QString& noteTitle)
@@ -689,7 +871,7 @@ bool MainWindow::createAndOpenNote(const QString& dirPath, const QString& noteTi
         cleanTitle = cleanTitle.trimmed();
     }
 
-    if (dirPath.isEmpty() || !isValidNoteTitle(cleanTitle)) {
+    if (dirPath.isEmpty() || !isValidFileName(cleanTitle)) {
         return false;
     }
 
@@ -715,6 +897,40 @@ bool MainWindow::createAndOpenNote(const QString& dirPath, const QString& noteTi
             this,
             tr("Could Not Create Note"),
             tr("Failed to write \"%1\": %2").arg(fullPath, file.errorString()));
+        return false;
+    }
+
+    const QString canonical = QFileInfo(fullPath).canonicalFilePath();
+    m_vaultIndex->indexSingleFile(canonical);
+    m_sidebar->selectFile(canonical);
+    openNotePath(canonical);
+    return true;
+}
+
+bool MainWindow::createAndOpenSheet(const QString& dirPath, const QString& sheetFileName)
+{
+    const QString cleanName = sheetFileName.trimmed();
+    if (dirPath.isEmpty() || !isValidFileName(cleanName) || !SheetIO::isSheetFile(cleanName)) {
+        return false;
+    }
+
+    const QString fullPath = QDir(dirPath).filePath(cleanName);
+    if (QFileInfo::exists(fullPath)) {
+        openNotePath(fullPath);
+        return true;
+    }
+
+    SheetData starter;
+    starter.sheetName = QStringLiteral("Sheet1");
+    starter.columnCount = 4;
+    starter.rows = {
+        {QStringLiteral("Item"), QStringLiteral("Done"), QStringLiteral("Value"), QStringLiteral("Notes")},
+        {QString(), QStringLiteral("[ ]"), QString(), QString()},
+    };
+
+    QString err;
+    if (!SheetIO::saveSheet(fullPath, starter, &err)) {
+        QMessageBox::critical(this, tr("Could Not Create Sheet"), err);
         return false;
     }
 
@@ -754,7 +970,7 @@ void MainWindow::updateWindowTitle()
     }
 
     const QString fileName = QFileInfo(m_currentFilePath).fileName();
-    const bool modified = m_editor->document()->isModified();
+    const bool modified = isActiveDocumentModified();
     setWindowTitle(
         QStringLiteral("%1%2 — Folio")
             .arg(modified ? QStringLiteral("*") : QString(), fileName));
@@ -763,19 +979,33 @@ void MainWindow::updateWindowTitle()
 void MainWindow::updateActionStates()
 {
     const bool vaultOpen = m_sidebar->hasOpenVault();
-    const bool noteOpen = !m_currentFilePath.isEmpty();
-    const bool modified = noteOpen && m_editor->document()->isModified();
+    const bool docOpen = !m_currentFilePath.isEmpty();
+    const bool modified = docOpen && isActiveDocumentModified();
+    const bool sheetActive = (m_activeKind == ActiveDocumentKind::Sheet);
 
     m_newNoteAction->setEnabled(vaultOpen);
     m_newFromTemplateAction->setEnabled(vaultOpen);
+    m_newSheetFromTemplateAction->setEnabled(vaultOpen);
     m_newFolderAction->setEnabled(vaultOpen);
     m_quickSwitcherAction->setEnabled(vaultOpen);
     m_saveAction->setEnabled(modified);
+    m_previewAction->setEnabled(!sheetActive);
+}
+
+bool MainWindow::isActiveDocumentModified() const
+{
+    if (m_activeKind == ActiveDocumentKind::Sheet) {
+        return m_sheetWidget && m_sheetWidget->isModified();
+    }
+    if (m_activeKind == ActiveDocumentKind::Markdown) {
+        return m_editor && m_editor->document()->isModified();
+    }
+    return false;
 }
 
 bool MainWindow::maybeSave()
 {
-    if (m_currentFilePath.isEmpty() || !m_editor->document()->isModified()) {
+    if (m_currentFilePath.isEmpty() || !isActiveDocumentModified()) {
         return true;
     }
 

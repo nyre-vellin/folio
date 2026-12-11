@@ -35,6 +35,7 @@ signals:
     void fileSelected(const QString& filePath);
     void noteCreated(const QString& filePath);
     void newFromTemplateRequested();
+    void newSheetFromTemplateRequested();
     void vaultChanged(const QString& vaultPath);
 
 private slots:
@@ -44,7 +45,7 @@ private slots:
 
 private:
     [[nodiscard]] static bool isValidEntryName(const QString& name);
-    void emitIfMarkdownFile(const QModelIndex& index);
+    void emitIfSupportedFile(const QModelIndex& index);
 
     QLabel* m_vaultTitleLabel{nullptr};
     QStackedWidget* m_stack{nullptr};

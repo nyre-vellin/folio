@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.22)
 
 project(folio
-    VERSION 0.2.0
+    VERSION 0.3.0
     DESCRIPTION "Offline-first C++20 and Qt 6 personal knowledge management desktop app"
     LANGUAGES C CXX
 )
@@ -19,7 +19,11 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 find_package(Qt6 6.2 REQUIRED COMPONENTS Widgets Concurrent)
 find_package(SQLite3 REQUIRED)
 
-# Locate system md4c-html (Fedora md4c-devel) or automatically fetch mity/md4c.
+include(FetchContent)
+
+# ---------------------------------------------------------------------------
+# md4c-html (system package on Fedora or automatic FetchContent fallback)
+# ---------------------------------------------------------------------------
 set(FOLIO_MD4C_TARGET "")
 
 find_package(md4c CONFIG QUIET)
@@ -39,7 +43,6 @@ endif()
 
 if(NOT FOLIO_MD4C_TARGET)
     message(STATUS "System md4c-html not found; fetching mity/md4c via FetchContent")
-    include(FetchContent)
     set(BUILD_MD2HTML_EXECUTABLE OFF CACHE BOOL "Disable md2html CLI tool" FORCE)
     set(BUILD_SHARED_LIBS OFF CACHE BOOL "Build md4c as a static library" FORCE)
     FetchContent_Declare(
@@ -60,6 +63,34 @@ if(NOT FOLIO_MD4C_TARGET)
     endif()
 endif()
 
+# ---------------------------------------------------------------------------
+# OpenXLSX (FetchContent with tests, samples, docs, and benchmarks disabled)
+# ---------------------------------------------------------------------------
+set(OPENXLSX_BUILD_TESTS OFF CACHE BOOL "Disable OpenXLSX tests" FORCE)
+set(OPENXLSX_BUILD_SAMPLES OFF CACHE BOOL "Disable OpenXLSX samples" FORCE)
+set(OPENXLSX_BUILD_DOCS OFF CACHE BOOL "Disable OpenXLSX docs" FORCE)
+set(OPENXLSX_CREATE_DOCS OFF CACHE BOOL "Disable OpenXLSX Doxygen docs" FORCE)
+set(OPENXLSX_BUILD_BENCHMARKS OFF CACHE BOOL "Disable OpenXLSX benchmarks" FORCE)
+
+FetchContent_Declare(
+    OpenXLSX
+    GIT_REPOSITORY https://github.com/troldal/OpenXLSX.git
+    GIT_TAG master
+    GIT_SHALLOW TRUE
+)
+FetchContent_MakeAvailable(OpenXLSX)
+
+if(TARGET OpenXLSX::OpenXLSX)
+    set(FOLIO_OPENXLSX_TARGET OpenXLSX::OpenXLSX)
+elseif(TARGET OpenXLSX)
+    set(FOLIO_OPENXLSX_TARGET OpenXLSX)
+else()
+    message(FATAL_ERROR "Failed to configure OpenXLSX target from FetchContent")
+endif()
+
+# ---------------------------------------------------------------------------
+# Folio Desktop Application Target
+# ---------------------------------------------------------------------------
 add_executable(folio
     src/main.cpp
     src/MainWindow.h
@@ -78,6 +109,16 @@ add_executable(folio
     src/BacklinksPanel.cpp
     src/TemplateManager.h
     src/TemplateManager.cpp
+    src/FormulaEvaluator.h
+    src/FormulaEvaluator.cpp
+    src/SheetIO.h
+    src/SheetIO.cpp
+    src/SheetModel.h
+    src/SheetModel.cpp
+    src/SheetCellDelegate.h
+    src/SheetCellDelegate.cpp
+    src/SheetWidget.h
+    src/SheetWidget.cpp
 )
 
 target_link_libraries(folio
@@ -86,6 +127,7 @@ target_link_libraries(folio
         Qt6::Concurrent
         SQLite::SQLite3
         ${FOLIO_MD4C_TARGET}
+        ${FOLIO_OPENXLSX_TARGET}
 )
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")

@@ -7,6 +7,7 @@
 
 class BacklinksPanel;
 class MarkdownEditor;
+class SheetWidget;
 class VaultIndex;
 class VaultSidebar;
 
@@ -15,6 +16,7 @@ class QCloseEvent;
 class QEvent;
 class QLabel;
 class QSplitter;
+class QStackedWidget;
 class QTextBrowser;
 class QTimer;
 class QUrl;
@@ -40,7 +42,10 @@ private slots:
     void onNoteCreatedInSidebar(const QString& filePath);
     void onEditorTextChanged();
     void onDocumentModificationChanged(bool modified);
+    void onSheetModificationChanged(bool modified);
     void onCursorPositionChanged();
+    void onSheetActiveCellChanged(const QString& summary);
+    void onSheetReloadedFromDisk(const QString& filePath);
     void onPreviewToggled(bool visible);
     void onBacklinksToggled(bool visible);
     void onBacklinksDockVisibilityChanged(bool visible);
@@ -50,10 +55,17 @@ private slots:
     void openOrCreateWikilink(const QString& rawTarget);
     void openQuickSwitcher();
     void createNoteFromTemplate();
+    void createSheetFromTemplate();
     void refreshBacklinksIfVisible();
     bool saveCurrentFile();
 
 private:
+    enum class ActiveDocumentKind {
+        None,
+        Markdown,
+        Sheet,
+    };
+
     void setupActionsAndToolbar();
     void setupCentralWorkspace();
     void setupBacklinksDock();
@@ -63,14 +75,18 @@ private:
     void updateWindowTitle();
     void updateActionStates();
     bool createAndOpenNote(const QString& dirPath, const QString& noteTitle);
+    bool createAndOpenSheet(const QString& dirPath, const QString& sheetFileName);
+    [[nodiscard]] bool isActiveDocumentModified() const;
     [[nodiscard]] bool maybeSave();
 
     static constexpr int kPreviewDebounceMs = 180;
 
     VaultIndex* m_vaultIndex{nullptr};
     VaultSidebar* m_sidebar{nullptr};
+    QStackedWidget* m_workspaceStack{nullptr};
     MarkdownEditor* m_editor{nullptr};
     QTextBrowser* m_preview{nullptr};
+    SheetWidget* m_sheetWidget{nullptr};
     BacklinksPanel* m_backlinksPanel{nullptr};
     QSplitter* m_mainSplitter{nullptr};
     QSplitter* m_editorPreviewSplitter{nullptr};
@@ -79,6 +95,7 @@ private:
     QAction* m_openVaultAction{nullptr};
     QAction* m_newNoteAction{nullptr};
     QAction* m_newFromTemplateAction{nullptr};
+    QAction* m_newSheetFromTemplateAction{nullptr};
     QAction* m_newFolderAction{nullptr};
     QAction* m_saveAction{nullptr};
     QAction* m_quickSwitcherAction{nullptr};
@@ -90,6 +107,7 @@ private:
 
     MarkdownRenderer m_renderer;
     QString m_currentFilePath;
+    ActiveDocumentKind m_activeKind{ActiveDocumentKind::None};
     bool m_isLoadingFile{false};
     bool m_previewOpenedOnce{false};
 };
