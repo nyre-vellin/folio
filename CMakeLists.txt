@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.22)
 
 project(folio
-    VERSION 0.1.0
+    VERSION 0.2.0
     DESCRIPTION "Offline-first C++20 and Qt 6 personal knowledge management desktop app"
     LANGUAGES C CXX
 )
@@ -16,7 +16,8 @@ set(CMAKE_AUTOUIC ON)
 
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-find_package(Qt6 6.2 REQUIRED COMPONENTS Widgets)
+find_package(Qt6 6.2 REQUIRED COMPONENTS Widgets Concurrent)
+find_package(SQLite3 REQUIRED)
 
 # Locate system md4c-html (Fedora md4c-devel) or automatically fetch mity/md4c.
 set(FOLIO_MD4C_TARGET "")
@@ -69,11 +70,21 @@ add_executable(folio
     src/MarkdownHighlighter.cpp
     src/MarkdownRenderer.h
     src/MarkdownRenderer.cpp
+    src/VaultIndex.h
+    src/VaultIndex.cpp
+    src/QuickSwitcherDialog.h
+    src/QuickSwitcherDialog.cpp
+    src/BacklinksPanel.h
+    src/BacklinksPanel.cpp
+    src/TemplateManager.h
+    src/TemplateManager.cpp
 )
 
 target_link_libraries(folio
     PRIVATE
         Qt6::Widgets
+        Qt6::Concurrent
+        SQLite::SQLite3
         ${FOLIO_MD4C_TARGET}
 )
 

@@ -6,6 +6,9 @@
 #include <QColor>
 #include <QFont>
 #include <QFontDatabase>
+#include <QRegularExpression>
+#include <QStringList>
+#include <QUrl>
 
 #include <algorithm>
 #include <string>
@@ -40,7 +43,135 @@ void replaceAllInPlace(std::string& haystack, const std::string& needle, const s
     }
 }
 
+QString escapeMarkdownLinkLabel(const QString& label)
+{
+    QString out;
+    out.reserve(label.size() + 4);
+    for (const QChar ch : label) {
+        if (ch == QLatin1Char('\\') || ch == QLatin1Char('[') || ch == QLatin1Char(']')) {
+            out.append(QLatin1Char('\\'));
+        }
+        out.append(ch);
+    }
+    return out;
+}
+
 } // namespace
+
+QString MarkdownRenderer::preprocessWikilinks(const QString& markdown)
+{
+    if (!markdown.contains(QStringLiteral("[["))) {
+        return markdown;
+    }
+
+    static const QRegularExpression fenceOpenRegex(QStringLiteral(R"(^\s{0,3}(`{3,}|~{3,}))"));
+    static const QRegularExpression fenceCloseBacktickRegex(QStringLiteral(R"(^\s{0,3}`{3,}\s*$)"));
+    static const QRegularExpression fenceCloseTildeRegex(QStringLiteral(R"(^\s{0,3}~{3,}\s*$)"));
+
+    enum class FenceState { None, Backtick, Tilde };
+    FenceState fenceState = FenceState::None;
+
+    const QStringList lines = markdown.split(QLatin1Char('\n'));
+    QStringList outputLines;
+    outputLines.reserve(lines.size());
+
+    for (const QString& rawLine : lines) {
+        QString line = rawLine;
+        const bool hadCR = line.endsWith(QLatin1Char('\r'));
+        if (hadCR) {
+            line.chop(1);
+        }
+
+        if (fenceState != FenceState::None) {
+            const auto& closeRe = (fenceState == FenceState::Backtick)
+                ? fenceCloseBacktickRegex
+                : fenceCloseTildeRegex;
+            if (closeRe.match(line).hasMatch()) {
+                fenceState = FenceState::None;
+            }
+            outputLines.append(rawLine);
+            continue;
+        }
+
+        if (const QRegularExpressionMatch openMatch = fenceOpenRegex.match(line); openMatch.hasMatch()) {
+            fenceState = openMatch.captured(1).startsWith(QLatin1Char('`'))
+                ? FenceState::Backtick
+                : FenceState::Tilde;
+            outputLines.append(rawLine);
+            continue;
+        }
+
+        if (!line.contains(QStringLiteral("[["))) {
+            outputLines.append(rawLine);
+            continue;
+        }
+
+        QString converted;
+        converted.reserve(line.size() + 32);
+
+        const qsizetype len = line.size();
+        qsizetype i = 0;
+        while (i < len) {
+            // Preserve inline code spans verbatim.
+            if (line.at(i) == QLatin1Char('`')) {
+                qsizetype tickCount = 0;
+                while (i + tickCount < len && line.at(i + tickCount) == QLatin1Char('`')) {
+                    ++tickCount;
+                }
+                const QString closingTicks(tickCount, QLatin1Char('`'));
+                const qsizetype closePos = line.indexOf(closingTicks, i + tickCount);
+                if (closePos >= 0) {
+                    const qsizetype spanEnd = closePos + tickCount;
+                    converted.append(QStringView(line).sliced(i, spanEnd - i));
+                    i = spanEnd;
+                    continue;
+                }
+                converted.append(QStringView(line).sliced(i, tickCount));
+                i += tickCount;
+                continue;
+            }
+
+            if (i + 1 < len && line.at(i) == QLatin1Char('[') && line.at(i + 1) == QLatin1Char('[')) {
+                const qsizetype closePos = line.indexOf(QStringLiteral("]]"), i + 2);
+                if (closePos > i + 2) {
+                    const QString inner = line.mid(i + 2, closePos - (i + 2));
+                    if (!inner.contains(QLatin1Char('[')) && !inner.contains(QLatin1Char(']'))) {
+                        QString rawTarget = inner;
+                        QString rawAlias;
+                        const qsizetype pipePos = inner.indexOf(QLatin1Char('|'));
+                        if (pipePos >= 0) {
+                            rawTarget = inner.left(pipePos);
+                            rawAlias = inner.mid(pipePos + 1);
+                        }
+
+                        const QString target = rawTarget.trimmed();
+                        const QString label = rawAlias.trimmed().isEmpty() ? target : rawAlias.trimmed();
+                        if (!target.isEmpty()) {
+                            const QByteArray encodedTarget = QUrl::toPercentEncoding(target);
+                            converted.append(QLatin1Char('['));
+                            converted.append(escapeMarkdownLinkLabel(label));
+                            converted.append(QStringLiteral("](vault://note/"));
+                            converted.append(QString::fromLatin1(encodedTarget));
+                            converted.append(QLatin1Char(')'));
+                            i = closePos + 2;
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            converted.append(line.at(i));
+            ++i;
+        }
+
+        if (hadCR) {
+            converted.append(QLatin1Char('\r'));
+        }
+        outputLines.append(std::move(converted));
+    }
+
+    return outputLines.join(QLatin1Char('\n'));
+}
 
 QString MarkdownRenderer::renderBodyFragment(const QString& markdown) const
 {
@@ -48,7 +179,8 @@ QString MarkdownRenderer::renderBodyFragment(const QString& markdown) const
         return {};
     }
 
-    const QByteArray utf8 = markdown.toUtf8();
+    const QString preprocessed = preprocessWikilinks(markdown);
+    const QByteArray utf8 = preprocessed.toUtf8();
     std::string html;
     html.reserve(static_cast<std::size_t>(utf8.size()) * 2 + 256);
 

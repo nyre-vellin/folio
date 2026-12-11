@@ -257,6 +257,7 @@ void VaultSidebar::createNewNote()
         m_treeView->expand(parentIdx);
     }
     selectFile(fullPath);
+    emit noteCreated(fullPath);
     emit fileSelected(fullPath);
 }
 
@@ -372,9 +373,11 @@ void VaultSidebar::onCustomContextMenuRequested(const QPoint& pos)
 
     QMenu menu(this);
     QAction* newNoteAction = menu.addAction(tr("New Note Here..."));
+    QAction* newFromTemplateAction = menu.addAction(tr("New from Template Here..."));
     QAction* newFolderAction = menu.addAction(tr("New Folder Here..."));
 
     connect(newNoteAction, &QAction::triggered, this, &VaultSidebar::createNewNote);
+    connect(newFromTemplateAction, &QAction::triggered, this, &VaultSidebar::newFromTemplateRequested);
     connect(newFolderAction, &QAction::triggered, this, &VaultSidebar::createNewFolder);
 
     menu.exec(m_treeView->viewport()->mapToGlobal(pos));

@@ -6,6 +6,7 @@
 #include <QFontDatabase>
 #include <QFontMetricsF>
 #include <QKeyEvent>
+#include <QMouseEvent>
 #include <QTextBlock>
 #include <QTextCursor>
 #include <QTextDocument>
@@ -37,6 +38,12 @@ bool overlapsRange(const std::vector<std::pair<int, int>>& ranges, int start, in
     return false;
 }
 
+bool isFenceLine(const QString& text)
+{
+    static const QRegularExpression fenceRe(QStringLiteral(R"(^\s{0,3}(?:`{3,}|~{3,}))"));
+    return fenceRe.match(text).hasMatch();
+}
+
 } // namespace
 
 MarkdownHighlighter::MarkdownHighlighter(QTextDocument* document, const QPalette& palette)
@@ -57,7 +64,7 @@ MarkdownHighlighter::MarkdownHighlighter(QTextDocument* document, const QPalette
     , m_italicUnderscoreRegex(QStringLiteral(R"((?<![\w_])(_)(?!\s|_)([^_]+?)(?<!\s)(_)(?![\w_]))"))
     , m_strikeRegex(QStringLiteral(R"((~~)(?=\S)(.+?)(?<=\S)(~~))"))
     , m_markdownLinkRegex(QStringLiteral(R"((\[)([^\]]+)(\]\()([^)]+)(\)))"))
-    , m_wikiLinkRegex(QStringLiteral(R"((\[\[)([^\]]+)(\]\]))"))
+    , m_wikiLinkRegex(QStringLiteral(R"((\[\[)([^\]|]+)(?:(\|)([^\]]+))?(\]\]))"))
 {
     rebuildFormats(m_palette);
 }
@@ -86,13 +93,15 @@ void MarkdownHighlighter::rebuildFormats(const QPalette& palette)
         ? blendColor(base, QColor(255, 255, 255), 0.055)
         : blendColor(base, QColor(0, 0, 0), 0.04);
 
-    // Ensure heading accent maintains strong contrast in both light and dark themes.
+    // Ensure heading/link accent maintains strong contrast in both light and dark themes.
     QColor headingAccent = link.isValid() ? link : highlight;
     if (darkMode && headingAccent.lightnessF() < 0.58) {
         headingAccent = blendColor(headingAccent, QColor(255, 255, 255), 0.35);
     } else if (!darkMode && headingAccent.lightnessF() > 0.48) {
         headingAccent = blendColor(headingAccent, QColor(0, 0, 0), 0.25);
     }
+
+    const QColor mutedAccent = blendColor(headingAccent, base, darkMode ? 0.35 : 0.38);
 
     const QFont docFont = document() ? document()->defaultFont() : QFontDatabase::systemFont(QFontDatabase::FixedFont);
     const qreal basePt = docFont.pointSizeF() > 0.0 ? docFont.pointSizeF() : 11.0;
@@ -161,6 +170,9 @@ void MarkdownHighlighter::rebuildFormats(const QPalette& palette)
     m_linkLabelFormat = QTextCharFormat{};
     m_linkLabelFormat.setForeground(headingAccent);
     m_linkLabelFormat.setFontUnderline(true);
+
+    m_wikiTargetMutedFormat = QTextCharFormat{};
+    m_wikiTargetMutedFormat.setForeground(mutedAccent);
 
     m_hrFormat = QTextCharFormat{};
     m_hrFormat.setForeground(mutedSyntax);
@@ -285,7 +297,7 @@ void MarkdownHighlighter::applyInlineRules(const QString& text, int startOffset)
 {
     std::vector<std::pair<int, int>> protectedRanges;
 
-    // Inline code (`...`) is matched first so delimiters inside code are ignored by emphasis rules.
+    // Inline code (`...`) is matched first so delimiters inside code are ignored by emphasis & link rules.
     auto codeIt = m_inlineCodeRegex.globalMatch(text, startOffset);
     while (codeIt.hasNext()) {
         const QRegularExpressionMatch m = codeIt.next();
@@ -306,6 +318,39 @@ void MarkdownHighlighter::applyInlineRules(const QString& text, int startOffset)
         mergeSpanFormat(openStart, openLen, mutedCodeTick);
         mergeSpanFormat(bodyStart, bodyLen, m_inlineCodeFormat);
         mergeSpanFormat(closeStart, closeLen, mutedCodeTick);
+    }
+
+    // Wikilinks: [[Note]] and [[Note|Alias]] — protect from emphasis rules inside note titles.
+    auto wikiIt = m_wikiLinkRegex.globalMatch(text, startOffset);
+    while (wikiIt.hasNext()) {
+        const QRegularExpressionMatch m = wikiIt.next();
+        const int fullStart = static_cast<int>(m.capturedStart(0));
+        const int fullEnd = static_cast<int>(m.capturedEnd(0));
+        if (overlapsRange(protectedRanges, fullStart, fullEnd)) {
+            continue;
+        }
+        protectedRanges.emplace_back(fullStart, fullEnd);
+
+        const int openStart = static_cast<int>(m.capturedStart(1));
+        const int openLen = static_cast<int>(m.capturedLength(1));
+        const int targetStart = static_cast<int>(m.capturedStart(2));
+        const int targetLen = static_cast<int>(m.capturedLength(2));
+        const int pipeStart = static_cast<int>(m.capturedStart(3));
+        const int pipeLen = static_cast<int>(m.capturedLength(3));
+        const int aliasStart = static_cast<int>(m.capturedStart(4));
+        const int aliasLen = static_cast<int>(m.capturedLength(4));
+        const int closeStart = static_cast<int>(m.capturedStart(5));
+        const int closeLen = static_cast<int>(m.capturedLength(5));
+
+        mergeSpanFormat(openStart, openLen, m_syntaxFormat);
+        if (pipeLen > 0 && aliasLen > 0) {
+            mergeSpanFormat(targetStart, targetLen, m_wikiTargetMutedFormat);
+            mergeSpanFormat(pipeStart, pipeLen, m_syntaxFormat);
+            mergeSpanFormat(aliasStart, aliasLen, m_linkLabelFormat);
+        } else {
+            mergeSpanFormat(targetStart, targetLen, m_linkLabelFormat);
+        }
+        mergeSpanFormat(closeStart, closeLen, m_syntaxFormat);
     }
 
     auto applyDelimitedRule = [&](const QRegularExpression& regex, const QTextCharFormat& bodyFormat, bool protect) {
@@ -342,7 +387,7 @@ void MarkdownHighlighter::applyInlineRules(const QString& text, int startOffset)
     applyDelimitedRule(m_italicUnderscoreRegex, m_italicFormat, false);
     applyDelimitedRule(m_strikeRegex, m_strikethroughFormat, false);
 
-    // Markdown links: [label](target)
+    // Standard Markdown links: [label](target)
     auto linkIt = m_markdownLinkRegex.globalMatch(text, startOffset);
     while (linkIt.hasNext()) {
         const QRegularExpressionMatch m = linkIt.next();
@@ -357,21 +402,6 @@ void MarkdownHighlighter::applyInlineRules(const QString& text, int startOffset)
         mergeSpanFormat(static_cast<int>(m.capturedStart(3)), static_cast<int>(m.capturedLength(3)), m_syntaxFormat);
         mergeSpanFormat(static_cast<int>(m.capturedStart(4)), static_cast<int>(m.capturedLength(4)), m_syntaxFormat);
         mergeSpanFormat(static_cast<int>(m.capturedStart(5)), static_cast<int>(m.capturedLength(5)), m_syntaxFormat);
-    }
-
-    // Wikilinks: [[target]] (Phase 2 ready)
-    auto wikiIt = m_wikiLinkRegex.globalMatch(text, startOffset);
-    while (wikiIt.hasNext()) {
-        const QRegularExpressionMatch m = wikiIt.next();
-        const int fullStart = static_cast<int>(m.capturedStart(0));
-        const int fullEnd = static_cast<int>(m.capturedEnd(0));
-        if (overlapsRange(protectedRanges, fullStart, fullEnd)) {
-            continue;
-        }
-
-        mergeSpanFormat(static_cast<int>(m.capturedStart(1)), static_cast<int>(m.capturedLength(1)), m_syntaxFormat);
-        mergeSpanFormat(static_cast<int>(m.capturedStart(2)), static_cast<int>(m.capturedLength(2)), m_linkLabelFormat);
-        mergeSpanFormat(static_cast<int>(m.capturedStart(3)), static_cast<int>(m.capturedLength(3)), m_syntaxFormat);
     }
 }
 
@@ -408,6 +438,7 @@ MarkdownEditor::MarkdownEditor(QWidget* parent)
     setWordWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);
     setPlaceholderText(tr("Open a vault and select or create a Markdown note..."));
     document()->setDocumentMargin(24.0);
+    viewport()->setMouseTracking(true);
 
     configureTypography();
     m_highlighter = new MarkdownHighlighter(document(), palette());
@@ -416,6 +447,68 @@ MarkdownEditor::MarkdownEditor(QWidget* parent)
 MarkdownHighlighter* MarkdownEditor::highlighter() const noexcept
 {
     return m_highlighter;
+}
+
+QString MarkdownEditor::wikilinkAtPosition(const QPoint& viewportPos) const
+{
+    const QTextCursor cursor = cursorForPosition(viewportPos);
+    const QTextBlock block = cursor.block();
+    if (!block.isValid()) {
+        return {};
+    }
+
+    // Ignore lines inside fenced code blocks or fence delimiters.
+    if (block.userState() > 0) {
+        return {};
+    }
+
+    const QString line = block.text();
+    if (isFenceLine(line)) {
+        return {};
+    }
+
+    const qsizetype col = cursor.positionInBlock();
+    const qsizetype len = line.size();
+    qsizetype i = 0;
+
+    while (i < len) {
+        // Skip inline code spans (`...`).
+        if (line.at(i) == QLatin1Char('`')) {
+            qsizetype tickCount = 0;
+            while (i + tickCount < len && line.at(i + tickCount) == QLatin1Char('`')) {
+                ++tickCount;
+            }
+            const QString closingTicks(tickCount, QLatin1Char('`'));
+            const qsizetype closePos = line.indexOf(closingTicks, i + tickCount);
+            if (closePos >= 0) {
+                i = closePos + tickCount;
+                continue;
+            }
+            i += tickCount;
+            continue;
+        }
+
+        if (i + 1 < len && line.at(i) == QLatin1Char('[') && line.at(i + 1) == QLatin1Char('[')) {
+            const qsizetype closePos = line.indexOf(QStringLiteral("]]"), i + 2);
+            if (closePos > i + 2) {
+                const qsizetype linkEnd = closePos + 2;
+                if (col >= i && col < linkEnd) {
+                    const QString inner = line.mid(i + 2, closePos - (i + 2));
+                    if (!inner.contains(QLatin1Char('[')) && !inner.contains(QLatin1Char(']'))) {
+                        const qsizetype pipePos = inner.indexOf(QLatin1Char('|'));
+                        const QString target = (pipePos >= 0) ? inner.left(pipePos).trimmed() : inner.trimmed();
+                        return target;
+                    }
+                }
+                i = linkEnd;
+                continue;
+            }
+        }
+
+        ++i;
+    }
+
+    return {};
 }
 
 void MarkdownEditor::configureTypography()
@@ -453,6 +546,40 @@ void MarkdownEditor::keyPressEvent(QKeyEvent* event)
     }
 
     QPlainTextEdit::keyPressEvent(event);
+}
+
+void MarkdownEditor::keyReleaseEvent(QKeyEvent* event)
+{
+    if (event->key() == Qt::Key_Control && m_pointingCursorActive) {
+        setPointingCursor(false);
+    }
+    QPlainTextEdit::keyReleaseEvent(event);
+}
+
+void MarkdownEditor::mousePressEvent(QMouseEvent* event)
+{
+    if (event->button() == Qt::LeftButton && event->modifiers().testFlag(Qt::ControlModifier)) {
+        const QString target = wikilinkAtPosition(event->position().toPoint());
+        if (!target.isEmpty()) {
+            setPointingCursor(false);
+            emit wikilinkActivated(target);
+            event->accept();
+            return;
+        }
+    }
+
+    QPlainTextEdit::mousePressEvent(event);
+}
+
+void MarkdownEditor::mouseMoveEvent(QMouseEvent* event)
+{
+    if (event->modifiers().testFlag(Qt::ControlModifier)) {
+        setPointingCursor(!wikilinkAtPosition(event->position().toPoint()).isEmpty());
+    } else if (m_pointingCursorActive) {
+        setPointingCursor(false);
+    }
+
+    QPlainTextEdit::mouseMoveEvent(event);
 }
 
 void MarkdownEditor::changeEvent(QEvent* event)
@@ -558,4 +685,13 @@ void MarkdownEditor::handleReturnKey()
     }
     cursor.endEditBlock();
     setTextCursor(cursor);
+}
+
+void MarkdownEditor::setPointingCursor(bool enabled)
+{
+    if (m_pointingCursorActive == enabled) {
+        return;
+    }
+    m_pointingCursorActive = enabled;
+    viewport()->setCursor(enabled ? Qt::PointingHandCursor : Qt::IBeamCursor);
 }

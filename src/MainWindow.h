@@ -5,7 +5,9 @@
 #include <QMainWindow>
 #include <QString>
 
+class BacklinksPanel;
 class MarkdownEditor;
+class VaultIndex;
 class VaultSidebar;
 
 class QAction;
@@ -35,39 +37,53 @@ protected:
 private slots:
     void onVaultChanged(const QString& vaultPath);
     void onFileSelected(const QString& filePath);
+    void onNoteCreatedInSidebar(const QString& filePath);
     void onEditorTextChanged();
     void onDocumentModificationChanged(bool modified);
     void onCursorPositionChanged();
     void onPreviewToggled(bool visible);
+    void onBacklinksToggled(bool visible);
+    void onBacklinksDockVisibilityChanged(bool visible);
     void renderPreviewNow();
     void syncPreviewScroll();
     void onPreviewAnchorClicked(const QUrl& url);
+    void openOrCreateWikilink(const QString& rawTarget);
+    void openQuickSwitcher();
+    void createNoteFromTemplate();
+    void refreshBacklinksIfVisible();
     bool saveCurrentFile();
 
 private:
     void setupActionsAndToolbar();
     void setupCentralWorkspace();
+    void setupBacklinksDock();
     void setupStatusBar();
     void restoreWindowState();
     void saveWindowState() const;
     void updateWindowTitle();
     void updateActionStates();
+    bool createAndOpenNote(const QString& dirPath, const QString& noteTitle);
     [[nodiscard]] bool maybeSave();
 
     static constexpr int kPreviewDebounceMs = 180;
 
+    VaultIndex* m_vaultIndex{nullptr};
     VaultSidebar* m_sidebar{nullptr};
     MarkdownEditor* m_editor{nullptr};
     QTextBrowser* m_preview{nullptr};
+    BacklinksPanel* m_backlinksPanel{nullptr};
     QSplitter* m_mainSplitter{nullptr};
     QSplitter* m_editorPreviewSplitter{nullptr};
     QTimer* m_previewDebounceTimer{nullptr};
 
     QAction* m_openVaultAction{nullptr};
     QAction* m_newNoteAction{nullptr};
+    QAction* m_newFromTemplateAction{nullptr};
     QAction* m_newFolderAction{nullptr};
     QAction* m_saveAction{nullptr};
+    QAction* m_quickSwitcherAction{nullptr};
     QAction* m_previewAction{nullptr};
+    QAction* m_backlinksAction{nullptr};
 
     QLabel* m_pathStatusLabel{nullptr};
     QLabel* m_cursorStatusLabel{nullptr};

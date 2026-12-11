@@ -33,6 +33,8 @@ public slots:
 
 signals:
     void fileSelected(const QString& filePath);
+    void noteCreated(const QString& filePath);
+    void newFromTemplateRequested();
     void vaultChanged(const QString& vaultPath);
 
 private slots:

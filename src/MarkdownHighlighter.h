@@ -2,7 +2,9 @@
 
 #include <QPalette>
 #include <QPlainTextEdit>
+#include <QPoint>
 #include <QRegularExpression>
+#include <QString>
 #include <QSyntaxHighlighter>
 #include <QTextCharFormat>
 
@@ -10,6 +12,7 @@
 
 class QEvent;
 class QKeyEvent;
+class QMouseEvent;
 class QTextDocument;
 
 class MarkdownHighlighter final : public QSyntaxHighlighter
@@ -53,6 +56,7 @@ private:
     QTextCharFormat m_taskCheckedFormat;
     QTextCharFormat m_taskCompletedTextFormat;
     QTextCharFormat m_linkLabelFormat;
+    QTextCharFormat m_wikiTargetMutedFormat;
     QTextCharFormat m_hrFormat;
 
     // Pre-compiled regular expressions for zero-allocation-per-block matching.
@@ -82,9 +86,16 @@ public:
     explicit MarkdownEditor(QWidget* parent = nullptr);
 
     [[nodiscard]] MarkdownHighlighter* highlighter() const noexcept;
+    [[nodiscard]] QString wikilinkAtPosition(const QPoint& viewportPos) const;
+
+signals:
+    void wikilinkActivated(const QString& targetTitle);
 
 protected:
     void keyPressEvent(QKeyEvent* event) override;
+    void keyReleaseEvent(QKeyEvent* event) override;
+    void mousePressEvent(QMouseEvent* event) override;
+    void mouseMoveEvent(QMouseEvent* event) override;
     void changeEvent(QEvent* event) override;
 
 private:
@@ -92,8 +103,10 @@ private:
     void indentSelection();
     void outdentSelection();
     void handleReturnKey();
+    void setPointingCursor(bool enabled);
 
     static constexpr int kTabSpaces = 4;
 
     MarkdownHighlighter* m_highlighter{nullptr};
+    bool m_pointingCursorActive{false};
 };

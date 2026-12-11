@@ -1,6 +1,10 @@
 #include "MainWindow.h"
 
+#include "BacklinksPanel.h"
 #include "MarkdownHighlighter.h"
+#include "QuickSwitcherDialog.h"
+#include "TemplateManager.h"
+#include "VaultIndex.h"
 #include "VaultSidebar.h"
 
 #include <QAction>
@@ -37,14 +41,26 @@
 namespace {
 constexpr auto kSettingsGeometryKey = "window/geometry";
 constexpr auto kSettingsMainSplitterKey = "window/mainSplitter";
+
+bool isValidNoteTitle(const QString& title)
+{
+    if (title.isEmpty() || title == QStringLiteral(".") || title == QStringLiteral("..")) {
+        return false;
+    }
+    return !title.contains(QLatin1Char('/')) && !title.contains(QLatin1Char('\\'));
+}
 } // namespace
 
 MainWindow::MainWindow(QWidget* parent)
     : QMainWindow(parent)
 {
-    resize(1180, 760);
+    resize(1220, 780);
+
+    m_vaultIndex = new VaultIndex(this);
+    connect(m_vaultIndex, &VaultIndex::indexUpdated, this, &MainWindow::refreshBacklinksIfVisible);
 
     setupCentralWorkspace();
+    setupBacklinksDock();
     setupActionsAndToolbar();
     setupStatusBar();
 
@@ -68,6 +84,8 @@ void MainWindow::setupCentralWorkspace()
     m_sidebar = new VaultSidebar(m_mainSplitter);
     connect(m_sidebar, &VaultSidebar::vaultChanged, this, &MainWindow::onVaultChanged);
     connect(m_sidebar, &VaultSidebar::fileSelected, this, &MainWindow::onFileSelected);
+    connect(m_sidebar, &VaultSidebar::noteCreated, this, &MainWindow::onNoteCreatedInSidebar);
+    connect(m_sidebar, &VaultSidebar::newFromTemplateRequested, this, &MainWindow::createNoteFromTemplate);
 
     m_editorPreviewSplitter = new QSplitter(Qt::Horizontal, m_mainSplitter);
     m_editorPreviewSplitter->setChildrenCollapsible(false);
@@ -84,6 +102,7 @@ void MainWindow::setupCentralWorkspace()
             &QScrollBar::valueChanged,
             this,
             &MainWindow::syncPreviewScroll);
+    connect(m_editor, &MarkdownEditor::wikilinkActivated, this, &MainWindow::openOrCreateWikilink);
 
     m_preview = new QTextBrowser(m_editorPreviewSplitter);
     m_preview->setFrameShape(QFrame::NoFrame);
@@ -102,9 +121,23 @@ void MainWindow::setupCentralWorkspace()
     m_mainSplitter->addWidget(m_editorPreviewSplitter);
     m_mainSplitter->setStretchFactor(0, 0);
     m_mainSplitter->setStretchFactor(1, 1);
-    m_mainSplitter->setSizes({240, 940});
+    m_mainSplitter->setSizes({240, 980});
 
     setCentralWidget(m_mainSplitter);
+}
+
+void MainWindow::setupBacklinksDock()
+{
+    m_backlinksPanel = new BacklinksPanel(this);
+    addDockWidget(Qt::RightDockWidgetArea, m_backlinksPanel);
+    // Hidden by default on startup; toggled via toolbar button or Ctrl+Shift+B.
+    m_backlinksPanel->hide();
+
+    connect(m_backlinksPanel, &BacklinksPanel::noteActivated, this, &MainWindow::openNotePath);
+    connect(m_backlinksPanel,
+            &QDockWidget::visibilityChanged,
+            this,
+            &MainWindow::onBacklinksDockVisibilityChanged);
 }
 
 void MainWindow::setupActionsAndToolbar()
@@ -129,11 +162,19 @@ void MainWindow::setupActionsAndToolbar()
     m_newNoteAction->setStatusTip(tr("Create a new Markdown note in the selected folder"));
     connect(m_newNoteAction, &QAction::triggered, m_sidebar, &VaultSidebar::createNewNote);
 
+    m_newFromTemplateAction = new QAction(
+        iconWithFallback(QStringLiteral("document-new-from-template"), QStyle::SP_FileDialogDetailedView),
+        tr("New from Template"),
+        this);
+    m_newFromTemplateAction->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_N));
+    m_newFromTemplateAction->setStatusTip(tr("Create a new note from a template in _templates/ (Ctrl+Shift+N)"));
+    connect(m_newFromTemplateAction, &QAction::triggered, this, &MainWindow::createNoteFromTemplate);
+
     m_newFolderAction = new QAction(
         iconWithFallback(QStringLiteral("folder-new"), QStyle::SP_FileDialogNewFolder),
         tr("New Folder"),
         this);
-    m_newFolderAction->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_N));
+    m_newFolderAction->setShortcut(QKeySequence(Qt::CTRL | Qt::ALT | Qt::Key_N));
     m_newFolderAction->setStatusTip(tr("Create a new subfolder inside the vault"));
     connect(m_newFolderAction, &QAction::triggered, m_sidebar, &VaultSidebar::createNewFolder);
 
@@ -145,8 +186,17 @@ void MainWindow::setupActionsAndToolbar()
     m_saveAction->setStatusTip(tr("Save the active Markdown note to disk"));
     connect(m_saveAction, &QAction::triggered, this, &MainWindow::saveCurrentFile);
 
+    m_quickSwitcherAction = new QAction(
+        iconWithFallback(QStringLiteral("system-search"), QStyle::SP_FileDialogContentsView),
+        tr("Search"),
+        this);
+    m_quickSwitcherAction->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_K));
+    m_quickSwitcherAction->setShortcutContext(Qt::WindowShortcut);
+    m_quickSwitcherAction->setStatusTip(tr("Quick Switcher & full-text search (Ctrl+K)"));
+    connect(m_quickSwitcherAction, &QAction::triggered, this, &MainWindow::openQuickSwitcher);
+
     m_previewAction = new QAction(
-        iconWithFallback(QStringLiteral("view-split-left-right"), QStyle::SP_FileDialogContentsView),
+        iconWithFallback(QStringLiteral("view-split-left-right"), QStyle::SP_FileDialogListView),
         tr("Preview"),
         this);
     m_previewAction->setCheckable(true);
@@ -154,6 +204,16 @@ void MainWindow::setupActionsAndToolbar()
     m_previewAction->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_P));
     m_previewAction->setStatusTip(tr("Toggle side-by-side Markdown preview (Ctrl+Shift+P)"));
     connect(m_previewAction, &QAction::toggled, this, &MainWindow::onPreviewToggled);
+
+    m_backlinksAction = new QAction(
+        iconWithFallback(QStringLiteral("insert-link"), QStyle::SP_ArrowBack),
+        tr("Backlinks"),
+        this);
+    m_backlinksAction->setCheckable(true);
+    m_backlinksAction->setChecked(false);
+    m_backlinksAction->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_B));
+    m_backlinksAction->setStatusTip(tr("Toggle incoming backlinks panel (Ctrl+Shift+B)"));
+    connect(m_backlinksAction, &QAction::toggled, this, &MainWindow::onBacklinksToggled);
 
     auto* toolbar = addToolBar(tr("Vault Toolbar"));
     toolbar->setObjectName(QStringLiteral("MainToolBar"));
@@ -164,20 +224,25 @@ void MainWindow::setupActionsAndToolbar()
     toolbar->addAction(m_openVaultAction);
     toolbar->addSeparator();
     toolbar->addAction(m_newNoteAction);
+    toolbar->addAction(m_newFromTemplateAction);
     toolbar->addAction(m_newFolderAction);
     toolbar->addSeparator();
     toolbar->addAction(m_saveAction);
+    toolbar->addSeparator();
+    toolbar->addAction(m_quickSwitcherAction);
 
     auto* spacer = new QWidget(toolbar);
     spacer->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
     toolbar->addWidget(spacer);
 
     toolbar->addAction(m_previewAction);
+    toolbar->addAction(m_backlinksAction);
 
     QMenu* fileMenu = menuBar()->addMenu(tr("&File"));
     fileMenu->addAction(m_openVaultAction);
     fileMenu->addSeparator();
     fileMenu->addAction(m_newNoteAction);
+    fileMenu->addAction(m_newFromTemplateAction);
     fileMenu->addAction(m_newFolderAction);
     fileMenu->addSeparator();
     fileMenu->addAction(m_saveAction);
@@ -185,8 +250,12 @@ void MainWindow::setupActionsAndToolbar()
     QAction* quitAction = fileMenu->addAction(tr("&Quit"), this, &QWidget::close);
     quitAction->setShortcut(QKeySequence::Quit);
 
+    QMenu* searchMenu = menuBar()->addMenu(tr("&Search"));
+    searchMenu->addAction(m_quickSwitcherAction);
+
     QMenu* viewMenu = menuBar()->addMenu(tr("&View"));
     viewMenu->addAction(m_previewAction);
+    viewMenu->addAction(m_backlinksAction);
 }
 
 void MainWindow::setupStatusBar()
@@ -268,6 +337,7 @@ void MainWindow::openNotePath(const QString& filePath)
         renderPreviewNow();
     }
 
+    refreshBacklinksIfVisible();
     m_editor->setFocus();
 }
 
@@ -294,18 +364,27 @@ void MainWindow::changeEvent(QEvent* event)
 
 void MainWindow::onVaultChanged(const QString& vaultPath)
 {
+    m_vaultIndex->setVaultPath(vaultPath);
+
     if (!m_currentFilePath.isEmpty() && !vaultPath.isEmpty()) {
         const QString relative = QDir(vaultPath).relativeFilePath(m_currentFilePath);
         if (!relative.startsWith(QStringLiteral(".."))) {
             m_pathStatusLabel->setText(relative);
         }
     }
+
     updateActionStates();
+    refreshBacklinksIfVisible();
 }
 
 void MainWindow::onFileSelected(const QString& filePath)
 {
     openNotePath(filePath);
+}
+
+void MainWindow::onNoteCreatedInSidebar(const QString& filePath)
+{
+    m_vaultIndex->indexSingleFile(filePath);
 }
 
 void MainWindow::onEditorTextChanged()
@@ -361,6 +440,30 @@ void MainWindow::onPreviewToggled(bool visible)
     }
 }
 
+void MainWindow::onBacklinksToggled(bool visible)
+{
+    if (!m_backlinksPanel) {
+        return;
+    }
+
+    m_backlinksPanel->setVisible(visible);
+    if (visible) {
+        refreshBacklinksIfVisible();
+    }
+}
+
+void MainWindow::onBacklinksDockVisibilityChanged(bool visible)
+{
+    if (!m_backlinksAction) {
+        return;
+    }
+    const QSignalBlocker blocker(m_backlinksAction);
+    m_backlinksAction->setChecked(visible);
+    if (visible) {
+        refreshBacklinksIfVisible();
+    }
+}
+
 void MainWindow::renderPreviewNow()
 {
     const QString html = m_renderer.renderHtml(m_editor->toPlainText(), m_preview->palette());
@@ -394,6 +497,16 @@ void MainWindow::syncPreviewScroll()
 
 void MainWindow::onPreviewAnchorClicked(const QUrl& url)
 {
+    // Handle [[wikilink]] vault://note/<encoded-target> clicks.
+    if (url.scheme() == QStringLiteral("vault") && url.host() == QStringLiteral("note")) {
+        QString target = url.path(QUrl::FullyDecoded);
+        if (target.startsWith(QLatin1Char('/'))) {
+            target.remove(0, 1);
+        }
+        openOrCreateWikilink(target);
+        return;
+    }
+
     // Handle in-document anchor links (#section).
     if (url.isRelative() && url.path().isEmpty() && !url.fragment().isEmpty()) {
         m_preview->scrollToAnchor(url.fragment());
@@ -423,8 +536,119 @@ void MainWindow::onPreviewAnchorClicked(const QUrl& url)
         }
     }
 
-    // External URLs and future Phase 2 wikilinks are intercepted without launching a browser.
-    statusBar()->showMessage(tr("Link intercepted: %1").arg(url.toString()), 4000);
+    // External URLs are intercepted without launching an external browser or network call.
+    statusBar()->showMessage(tr("External link intercepted: %1").arg(url.toString()), 4000);
+}
+
+void MainWindow::openOrCreateWikilink(const QString& rawTarget)
+{
+    if (!m_sidebar->hasOpenVault()) {
+        return;
+    }
+
+    QString target = rawTarget.trimmed();
+    const qsizetype hashIdx = target.indexOf(QLatin1Char('#'));
+    if (hashIdx >= 0) {
+        target = target.left(hashIdx).trimmed();
+    }
+    if (target.endsWith(QStringLiteral(".md"), Qt::CaseInsensitive)) {
+        target.chop(3);
+        target = target.trimmed();
+    }
+    if (target.isEmpty()) {
+        return;
+    }
+
+    const QString resolvedPath = m_vaultIndex->resolveWikilinkTarget(target);
+    if (!resolvedPath.isEmpty() && QFileInfo::exists(resolvedPath)) {
+        openNotePath(resolvedPath);
+        return;
+    }
+
+    if (!isValidNoteTitle(target)) {
+        statusBar()->showMessage(tr("Invalid wikilink target: %1").arg(target), 4000);
+        return;
+    }
+
+    const QMessageBox::StandardButton choice = QMessageBox::question(
+        this,
+        tr("Create Linked Note"),
+        tr("Note \"%1\" does not exist in this vault.\nCreate \"%1.md\" in the vault root and open it?")
+            .arg(target),
+        QMessageBox::Yes | QMessageBox::No,
+        QMessageBox::Yes);
+
+    if (choice == QMessageBox::Yes) {
+        createAndOpenNote(m_sidebar->vaultPath(), target);
+    }
+}
+
+void MainWindow::openQuickSwitcher()
+{
+    if (!m_sidebar->hasOpenVault()) {
+        QMessageBox::information(
+            this,
+            tr("No Vault Open"),
+            tr("Open a local vault folder before searching notes."));
+        return;
+    }
+
+    QuickSwitcherDialog dialog(m_vaultIndex, this);
+    if (dialog.exec() != QDialog::Accepted) {
+        return;
+    }
+
+    switch (dialog.selectedAction()) {
+    case QuickSwitcherDialog::Action::OpenExisting:
+        openNotePath(dialog.selectedFilePath());
+        break;
+    case QuickSwitcherDialog::Action::CreateNew:
+        createAndOpenNote(m_sidebar->vaultPath(), dialog.newNoteTitle());
+        break;
+    case QuickSwitcherDialog::Action::None:
+        break;
+    }
+}
+
+void MainWindow::createNoteFromTemplate()
+{
+    if (!m_sidebar->hasOpenVault()) {
+        QMessageBox::information(
+            this,
+            tr("No Vault Open"),
+            tr("Please open a vault folder before creating a note from a template."));
+        return;
+    }
+
+    const QString createdPath = TemplateManager::createNoteFromTemplateDialog(
+        this,
+        m_sidebar->vaultPath(),
+        m_sidebar->targetDirectory());
+
+    if (createdPath.isEmpty()) {
+        return;
+    }
+
+    m_vaultIndex->indexSingleFile(createdPath);
+    m_vaultIndex->scheduleIncrementalRescan();
+    m_sidebar->selectFile(createdPath);
+    openNotePath(createdPath);
+}
+
+void MainWindow::refreshBacklinksIfVisible()
+{
+    if (!m_backlinksPanel || !m_backlinksPanel->isVisible()) {
+        return;
+    }
+
+    if (m_currentFilePath.isEmpty() || !m_vaultIndex->isReady()) {
+        m_backlinksPanel->clearBacklinks();
+        return;
+    }
+
+    const QString noteTitle = QFileInfo(m_currentFilePath).completeBaseName();
+    const QVector<VaultIndex::BacklinkItem> items = m_vaultIndex->backlinksForNote(m_currentFilePath);
+    m_backlinksPanel->setBacklinks(noteTitle, items);
 }
 
 bool MainWindow::saveCurrentFile()
@@ -452,7 +676,52 @@ bool MainWindow::saveCurrentFile()
     }
 
     m_editor->document()->setModified(false);
+    m_vaultIndex->indexSingleFile(m_currentFilePath);
     statusBar()->showMessage(tr("Saved %1").arg(QFileInfo(m_currentFilePath).fileName()), 2500);
+    return true;
+}
+
+bool MainWindow::createAndOpenNote(const QString& dirPath, const QString& noteTitle)
+{
+    QString cleanTitle = noteTitle.trimmed();
+    if (cleanTitle.endsWith(QStringLiteral(".md"), Qt::CaseInsensitive)) {
+        cleanTitle.chop(3);
+        cleanTitle = cleanTitle.trimmed();
+    }
+
+    if (dirPath.isEmpty() || !isValidNoteTitle(cleanTitle)) {
+        return false;
+    }
+
+    const QString fullPath = QDir(dirPath).filePath(cleanTitle + QStringLiteral(".md"));
+    if (QFileInfo::exists(fullPath)) {
+        openNotePath(fullPath);
+        return true;
+    }
+
+    const QString initialContent = QStringLiteral("# %1\n\n").arg(cleanTitle);
+    QSaveFile file(fullPath);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Text)) {
+        QMessageBox::critical(
+            this,
+            tr("Could Not Create Note"),
+            tr("Failed to create \"%1\": %2").arg(fullPath, file.errorString()));
+        return false;
+    }
+
+    const QByteArray utf8 = initialContent.toUtf8();
+    if (file.write(utf8) != utf8.size() || !file.commit()) {
+        QMessageBox::critical(
+            this,
+            tr("Could Not Create Note"),
+            tr("Failed to write \"%1\": %2").arg(fullPath, file.errorString()));
+        return false;
+    }
+
+    const QString canonical = QFileInfo(fullPath).canonicalFilePath();
+    m_vaultIndex->indexSingleFile(canonical);
+    m_sidebar->selectFile(canonical);
+    openNotePath(canonical);
     return true;
 }
 
@@ -498,7 +767,9 @@ void MainWindow::updateActionStates()
     const bool modified = noteOpen && m_editor->document()->isModified();
 
     m_newNoteAction->setEnabled(vaultOpen);
+    m_newFromTemplateAction->setEnabled(vaultOpen);
     m_newFolderAction->setEnabled(vaultOpen);
+    m_quickSwitcherAction->setEnabled(vaultOpen);
     m_saveAction->setEnabled(modified);
 }
 
