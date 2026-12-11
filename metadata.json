@@ -1,0 +1,6 @@
+{
+  "name": "Folio — Offline C++20 & Qt 6 Knowledge Manager",
+  "description": "Phase 1 of an offline-first, ultra-fast, zero-server personal knowledge management desktop app in pure C++20, Qt 6 Widgets, md4c, and CMake for Fedora Linux.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
