@@ -16,6 +16,7 @@ struct PageMetadata {
     QString icon;
     QString cover; // Empty, "preset:<id>", vault-relative path, or local file path
     bool favorite{false};
+    bool locked{false};
     QStringList tags;
     QVector<PageProperty> properties;
     QStringList rawExtraLines; // Preserves unknown nested YAML, block lists, comments, or multiline scalars

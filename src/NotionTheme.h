@@ -41,6 +41,12 @@ public:
         Dark = 2,
     };
 
+    enum class PageFontStyle : int {
+        Default = 0,
+        Serif = 1,
+        Mono = 2,
+    };
+
     static void loadSavedThemeMode();
     [[nodiscard]] static ThemeMode themeMode() noexcept;
     static void setThemeMode(ThemeMode mode);
@@ -63,6 +69,9 @@ public:
     // Applies the global Notion palette and stylesheet cleanly to the running QApplication.
     static void applyToApplication(QApplication& app);
 
-    // Returns the preferred proportional sans-serif font for Notion-style prose on Fedora KDE.
+    // Returns the preferred proportional sans-serif, serif, and monospace fonts on Fedora KDE.
     [[nodiscard]] static QString preferredProseFontFamily();
+    [[nodiscard]] static QString preferredSerifFontFamily();
+    [[nodiscard]] static QString preferredMonoFontFamily();
+    [[nodiscard]] static QString fontFamilyForStyle(PageFontStyle style);
 };

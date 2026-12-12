@@ -26,7 +26,17 @@ public:
         Board,
         Gallery,
         ChevronDown,
+        ChevronRight,
         ExternalLink,
+        Lock,
+        Unlock,
+        Clock,
+        Tag,
+        Property,
+        Smile,
+        Image,
+        Check,
+        BacklinkArrow,
     };
 
     // Renders a razor-sharp 2x HiDPI vector icon tinted to `color` using QPainter.

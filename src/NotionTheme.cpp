@@ -1,9 +1,11 @@
 #include "NotionTheme.h"
 
 #include <QApplication>
+#include <QCoreApplication>
 #include <QFontDatabase>
 #include <QGuiApplication>
 #include <QSettings>
+#include <QStringList>
 #include <QStyleHints>
 
 #include <array>
@@ -383,4 +385,55 @@ QString NotionTheme::preferredProseFontFamily()
         }
     }
     return QFontDatabase::systemFont(QFontDatabase::GeneralFont).family();
+}
+
+QString NotionTheme::preferredSerifFontFamily()
+{
+    const QStringList families = QFontDatabase::families();
+    static const QStringList kPreferred = {
+        QStringLiteral("Newsreader"),
+        QStringLiteral("Source Serif 4"),
+        QStringLiteral("Noto Serif"),
+        QStringLiteral("Georgia"),
+        QStringLiteral("Liberation Serif"),
+        QStringLiteral("DejaVu Serif"),
+    };
+    for (const QString& candidate : kPreferred) {
+        if (families.contains(candidate, Qt::CaseInsensitive)) {
+            return candidate;
+        }
+    }
+    return QStringLiteral("Serif");
+}
+
+QString NotionTheme::preferredMonoFontFamily()
+{
+    const QStringList families = QFontDatabase::families();
+    static const QStringList kPreferred = {
+        QStringLiteral("JetBrains Mono"),
+        QStringLiteral("IBM Plex Mono"),
+        QStringLiteral("Fira Code"),
+        QStringLiteral("Hack"),
+        QStringLiteral("Noto Sans Mono"),
+        QStringLiteral("DejaVu Sans Mono"),
+    };
+    for (const QString& candidate : kPreferred) {
+        if (families.contains(candidate, Qt::CaseInsensitive)) {
+            return candidate;
+        }
+    }
+    return QFontDatabase::systemFont(QFontDatabase::FixedFont).family();
+}
+
+QString NotionTheme::fontFamilyForStyle(PageFontStyle style)
+{
+    switch (style) {
+    case PageFontStyle::Serif:
+        return preferredSerifFontFamily();
+    case PageFontStyle::Mono:
+        return preferredMonoFontFamily();
+    case PageFontStyle::Default:
+    default:
+        return preferredProseFontFamily();
+    }
 }

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "NotionTheme.h"
 #include "SlashCommandMenu.h"
 #include "VaultIndex.h"
 #include "WikilinkMenu.h"
@@ -25,6 +26,7 @@ class QPaintEvent;
 class QResizeEvent;
 class QTextDocument;
 class QTimer;
+class QWheelEvent;
 class QWidget;
 
 class MarkdownHighlighter final : public QSyntaxHighlighter
@@ -98,6 +100,9 @@ public:
 
     void setDocumentContext(const QString& vaultPath, const QString& noteDirPath);
     void setWikilinkProvider(std::function<QVector<VaultIndex::PageSummary>(const QString& query)> provider);
+    void setEmbeddedInScrollArea(bool embedded);
+    void updateEmbeddedHeight();
+    void applyPageTypography(NotionTheme::PageFontStyle fontStyle, bool smallText, int zoomDelta);
 
     [[nodiscard]] MarkdownHighlighter* highlighter() const noexcept;
     [[nodiscard]] QString wikilinkAtPosition(const QPoint& viewportPos) const;
@@ -121,6 +126,7 @@ public:
 signals:
     void wikilinkActivated(const QString& targetTitle);
     void markdownLinkActivated(const QString& rawTarget);
+    void cursorViewportRectChanged(const QRect& rectInEditor);
 
 protected:
     void keyPressEvent(QKeyEvent* event) override;
@@ -128,6 +134,7 @@ protected:
     void mousePressEvent(QMouseEvent* event) override;
     void mouseMoveEvent(QMouseEvent* event) override;
     void mouseReleaseEvent(QMouseEvent* event) override;
+    void wheelEvent(QWheelEvent* event) override;
     void leaveEvent(QEvent* event) override;
     void resizeEvent(QResizeEvent* event) override;
     void focusOutEvent(QFocusEvent* event) override;
@@ -173,4 +180,7 @@ private:
     bool m_gutterPlusHovered{false};
     bool m_pointingCursorActive{false};
     bool m_inChangeEvent{false};
+    bool m_embeddedInScrollArea{false};
+    int m_lastEmbeddedWidth{-1};
+    QTimer* m_embeddedHeightTimer{nullptr};
 };

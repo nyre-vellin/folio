@@ -2,6 +2,7 @@
 
 #include <QPainter>
 #include <QPainterPath>
+#include <QPen>
 #include <QPixmap>
 #include <QPolygonF>
 
@@ -163,6 +164,11 @@ QIcon NotionIcons::icon(Kind kind, const QColor& color, int logicalSize)
         p.drawLine(QPointF(11.8, 6.2), QPointF(8.0, 10.0));
         break;
 
+    case Kind::ChevronRight:
+        p.drawLine(QPointF(6.2, 4.2), QPointF(10.0, 8.0));
+        p.drawLine(QPointF(6.2, 11.8), QPointF(10.0, 8.0));
+        break;
+
     case Kind::ExternalLink:
         p.drawLine(QPointF(9.0, 3.0), QPointF(13.0, 3.0));
         p.drawLine(QPointF(13.0, 3.0), QPointF(13.0, 7.0));
@@ -171,6 +177,94 @@ QIcon NotionIcons::icon(Kind kind, const QColor& color, int logicalSize)
         p.drawLine(QPointF(3.2, 4.2), QPointF(3.2, 12.8));
         p.drawLine(QPointF(3.2, 12.8), QPointF(11.8, 12.8));
         p.drawLine(QPointF(11.8, 12.8), QPointF(11.8, 9.5));
+        break;
+
+    case Kind::Lock:
+        p.drawRoundedRect(QRectF(3.4, 7.2, 9.2, 6.4), 1.6, 1.6);
+        {
+            QPainterPath shackle;
+            shackle.moveTo(5.4, 7.2);
+            shackle.lineTo(5.4, 5.2);
+            shackle.arcTo(QRectF(5.4, 2.6, 5.2, 5.2), 180.0, -180.0);
+            shackle.lineTo(10.6, 7.2);
+            p.drawPath(shackle);
+        }
+        break;
+
+    case Kind::Unlock:
+        p.drawRoundedRect(QRectF(3.4, 7.2, 9.2, 6.4), 1.6, 1.6);
+        {
+            QPainterPath shackle;
+            shackle.moveTo(5.4, 7.2);
+            shackle.lineTo(5.4, 5.2);
+            shackle.arcTo(QRectF(5.4, 2.6, 5.2, 5.2), 180.0, -145.0);
+            p.drawPath(shackle);
+        }
+        break;
+
+    case Kind::Clock:
+        p.drawEllipse(QPointF(8.0, 8.0), 5.6, 5.6);
+        p.drawLine(QPointF(8.0, 4.8), QPointF(8.0, 8.2));
+        p.drawLine(QPointF(8.0, 8.2), QPointF(10.4, 9.8));
+        break;
+
+    case Kind::Tag: {
+        QPainterPath path;
+        path.moveTo(2.6, 7.8);
+        path.lineTo(2.6, 3.4);
+        path.lineTo(7.0, 3.4);
+        path.lineTo(13.2, 9.6);
+        path.lineTo(8.8, 14.0);
+        path.closeSubpath();
+        p.drawPath(path);
+        p.setPen(Qt::NoPen);
+        p.setBrush(color);
+        p.drawEllipse(QPointF(5.2, 6.0), 0.9, 0.9);
+        break;
+    }
+
+    case Kind::Property:
+        p.drawLine(QPointF(3.0, 4.5), QPointF(13.0, 4.5));
+        p.drawLine(QPointF(3.0, 8.0), QPointF(10.5, 8.0));
+        p.drawLine(QPointF(3.0, 11.5), QPointF(12.0, 11.5));
+        break;
+
+    case Kind::Smile:
+        p.drawEllipse(QPointF(8.0, 8.0), 5.6, 5.6);
+        p.setPen(Qt::NoPen);
+        p.setBrush(color);
+        p.drawEllipse(QPointF(6.1, 6.7), 0.85, 0.85);
+        p.drawEllipse(QPointF(9.9, 6.7), 0.85, 0.85);
+        p.setPen(pen);
+        p.setBrush(Qt::NoBrush);
+        {
+            QPainterPath arc;
+            arc.moveTo(5.6, 9.5);
+            arc.quadTo(8.0, 11.8, 10.4, 9.5);
+            p.drawPath(arc);
+        }
+        break;
+
+    case Kind::Image:
+        p.drawRoundedRect(QRectF(2.4, 3.2, 11.2, 9.6), 1.6, 1.6);
+        p.drawEllipse(QPointF(5.6, 6.2), 1.0, 1.0);
+        p.drawLine(QPointF(3.2, 11.8), QPointF(6.8, 8.2));
+        p.drawLine(QPointF(6.8, 8.2), QPointF(9.0, 10.2));
+        p.drawLine(QPointF(8.3, 9.5), QPointF(10.6, 7.3));
+        p.drawLine(QPointF(10.6, 7.3), QPointF(13.2, 10.6));
+        break;
+
+    case Kind::Check:
+        p.drawRoundedRect(QRectF(2.6, 2.6, 10.8, 10.8), 2.0, 2.0);
+        p.drawLine(QPointF(5.2, 8.2), QPointF(7.2, 10.2));
+        p.drawLine(QPointF(7.2, 10.2), QPointF(11.0, 5.8));
+        break;
+
+    case Kind::BacklinkArrow:
+        p.drawLine(QPointF(4.2, 3.4), QPointF(4.2, 9.8));
+        p.drawLine(QPointF(4.2, 9.8), QPointF(12.2, 9.8));
+        p.drawLine(QPointF(9.4, 7.0), QPointF(12.2, 9.8));
+        p.drawLine(QPointF(9.4, 12.6), QPointF(12.2, 9.8));
         break;
     }
 

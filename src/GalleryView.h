@@ -42,6 +42,7 @@ private:
     void addNewCardItem();
     void editCardDetails(int sourceRow);
     void editCardTitle(int sourceRow);
+    void openCardDetailDialog(int sourceRow);
     void deleteCardRow(int sourceRow);
 
     SheetModel* m_model{nullptr};

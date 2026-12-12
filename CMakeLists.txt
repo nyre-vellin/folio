@@ -114,6 +114,8 @@ add_library(folio_core STATIC
     src/PageMetadata.cpp
     src/PageHeaderWidget.h
     src/PageHeaderWidget.cpp
+    src/PageOptionsPopover.h
+    src/PageOptionsPopover.cpp
     src/SlashCommandMenu.h
     src/SlashCommandMenu.cpp
     src/WikilinkMenu.h

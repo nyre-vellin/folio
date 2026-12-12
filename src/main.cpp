@@ -7,6 +7,7 @@
 #include <QFont>
 #include <QGuiApplication>
 #include <QIcon>
+#include <QSettings>
 
 int main(int argc, char* argv[])
 {
@@ -22,6 +23,15 @@ int main(int argc, char* argv[])
     QCoreApplication::setApplicationVersion(QStringLiteral("0.7.0"));
     QGuiApplication::setDesktopFileName(QStringLiteral("folio"));
     QApplication::setWindowIcon(QIcon(QStringLiteral(":/icons/app_icon.svg")));
+
+    const QString savedTheme = QSettings().value(QStringLiteral("appearance/themeMode"), QStringLiteral("system")).toString();
+    if (savedTheme == QStringLiteral("light")) {
+        NotionTheme::setThemeMode(NotionThemeMode::Light);
+    } else if (savedTheme == QStringLiteral("dark")) {
+        NotionTheme::setThemeMode(NotionThemeMode::Dark);
+    } else {
+        NotionTheme::setThemeMode(NotionThemeMode::System);
+    }
 
     QFont uiFont(NotionTheme::preferredProseFontFamily());
     if (uiFont.pointSizeF() <= 0.0) {

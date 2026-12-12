@@ -24,6 +24,7 @@ void TestMetadataAndIo::testYamlFrontmatterLongHeaderAndRoundTrip()
         "title: \"Design: Core #1\"\n"
         "icon: \xF0\x9F\x93\x9D\n"
         "favorite: true\n"
+        "locked: true\n"
         "tags: [cpp, qt6, design]\n"
         "custom_nested:\n"
         "  - item-one\n"
@@ -40,12 +41,14 @@ void TestMetadataAndIo::testYamlFrontmatterLongHeaderAndRoundTrip()
 
     QCOMPARE(meta.title, QStringLiteral("Design: Core #1"));
     QCOMPARE(meta.favorite, true);
+    QCOMPARE(meta.locked, true);
     QCOMPARE(meta.tags, (QStringList{QStringLiteral("cpp"), QStringLiteral("qt6"), QStringLiteral("design")}));
     QCOMPARE(meta.properties.size(), 160);
     QVERIFY(!meta.rawExtraLines.isEmpty());
     QVERIFY(body.contains(QStringLiteral("Body paragraph line 1")));
 
     const QString serialized = PageMetadataIO::serializeDocument(meta, body);
+    QVERIFY(serialized.contains(QStringLiteral("locked: true")));
     QVERIFY(serialized.contains(QStringLiteral("custom_nested:")));
     QVERIFY(serialized.contains(QStringLiteral("  - item-one")));
 

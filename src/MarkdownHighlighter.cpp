@@ -4,6 +4,7 @@
 #include "SheetIO.h"
 #include "UiUtils.h"
 
+#include <QAbstractTextDocumentLayout>
 #include <QAction>
 #include <QColor>
 #include <QDateTime>
@@ -25,10 +26,14 @@
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPaintEvent>
+#include <QPen>
 #include <QRect>
 #include <QResizeEvent>
 #include <QScreen>
+#include <QScrollArea>
 #include <QScrollBar>
+#include <QSizePolicy>
+#include <QStringList>
 #include <QTextBlock>
 #include <QTextCursor>
 #include <QTextDocument>
@@ -36,9 +41,12 @@
 #include <QTimer>
 #include <QToolButton>
 #include <QUrl>
+#include <QWheelEvent>
 #include <QWidget>
 
 #include <algorithm>
+#include <cmath>
+#include <functional>
 #include <utility>
 #include <vector>
 
@@ -556,7 +564,93 @@ MarkdownEditor::MarkdownEditor(QWidget* parent)
     });
     connect(verticalScrollBar(), &QScrollBar::valueChanged, this, &MarkdownEditor::dismissFormatBar);
 
+    m_embeddedHeightTimer = new QTimer(this);
+    m_embeddedHeightTimer->setSingleShot(true);
+    m_embeddedHeightTimer->setInterval(0);
+    connect(m_embeddedHeightTimer, &QTimer::timeout, this, &MarkdownEditor::updateEmbeddedHeight);
+    connect(document()->documentLayout(), &QAbstractTextDocumentLayout::documentSizeChanged, this, [this]() {
+        if (m_embeddedInScrollArea && m_embeddedHeightTimer) {
+            m_embeddedHeightTimer->start();
+        }
+    });
+    connect(this, &QPlainTextEdit::textChanged, this, [this]() {
+        if (m_embeddedInScrollArea && m_embeddedHeightTimer) {
+            m_embeddedHeightTimer->start();
+        }
+    });
+    connect(this, &QPlainTextEdit::cursorPositionChanged, this, [this]() {
+        if (m_embeddedInScrollArea) {
+            const QRect cr = cursorRect().translated(viewportMargins().left(), viewportMargins().top());
+            emit cursorViewportRectChanged(cr);
+        }
+    });
+
     applyNotionEditorStyle();
+}
+
+void MarkdownEditor::setEmbeddedInScrollArea(bool embedded)
+{
+    m_embeddedInScrollArea = embedded;
+    if (embedded) {
+        setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Minimum);
+        updateEmbeddedHeight();
+    } else {
+        setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+        setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+        setMinimumHeight(0);
+        setMaximumHeight(QWIDGETSIZE_MAX);
+        setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+    }
+}
+
+void MarkdownEditor::updateEmbeddedHeight()
+{
+    if (!m_embeddedInScrollArea) {
+        return;
+    }
+
+    qreal totalHeight = document()->documentMargin() * 2.0 + 18.0;
+    const qreal fallbackLineHeight = std::max<qreal>(18.0, QFontMetricsF(font()).lineSpacing());
+    for (QTextBlock block = document()->begin(); block.isValid(); block = block.next()) {
+        if (!block.isVisible()) {
+            continue;
+        }
+        const QRectF br = blockBoundingRect(block);
+        totalHeight += (br.height() > 0.0) ? br.height() : fallbackLineHeight;
+    }
+
+    const int targetHeight = std::max(320, static_cast<int>(std::ceil(totalHeight)));
+    if (minimumHeight() != targetHeight || maximumHeight() != targetHeight) {
+        setMinimumHeight(targetHeight);
+        setMaximumHeight(targetHeight);
+        updateGeometry();
+    }
+}
+
+void MarkdownEditor::applyPageTypography(NotionTheme::PageFontStyle fontStyle, bool smallText, int zoomDelta)
+{
+    const qreal basePt = smallText ? 9.8 : 11.5;
+    const qreal effectivePt = std::max(7.5, basePt + static_cast<qreal>(zoomDelta));
+
+    QFont f(NotionTheme::fontFamilyForStyle(fontStyle));
+    f.setPointSizeF(effectivePt);
+    f.setStyleHint(fontStyle == NotionTheme::PageFontStyle::Mono
+                       ? QFont::Monospace
+                       : (fontStyle == NotionTheme::PageFontStyle::Serif ? QFont::Serif : QFont::SansSerif));
+    setFont(f);
+    document()->setDefaultFont(f);
+
+    const qreal spaceWidth = QFontMetricsF(f).horizontalAdvance(QLatin1Char(' '));
+    setTabStopDistance(spaceWidth * static_cast<qreal>(kTabSpaces));
+
+    if (m_highlighter) {
+        m_highlighter->refreshPalette(palette());
+    }
+    if (m_embeddedInScrollArea && m_embeddedHeightTimer) {
+        m_embeddedHeightTimer->start();
+    }
 }
 
 void MarkdownEditor::setDocumentContext(const QString& vaultPath, const QString& noteDirPath)
@@ -1408,6 +1502,16 @@ void MarkdownEditor::mouseReleaseEvent(QMouseEvent* event)
     }
 }
 
+void MarkdownEditor::wheelEvent(QWheelEvent* event)
+{
+    if (m_embeddedInScrollArea) {
+        // Bubble wheel/trackpad scrolling seamlessly to the unified page QScrollArea.
+        event->ignore();
+        return;
+    }
+    QPlainTextEdit::wheelEvent(event);
+}
+
 void MarkdownEditor::leaveEvent(QEvent* event)
 {
     if (!m_gutterPlusHovered && m_hoveredBlockNumber != -1) {
@@ -1422,6 +1526,13 @@ void MarkdownEditor::resizeEvent(QResizeEvent* event)
     QPlainTextEdit::resizeEvent(event);
     const QRect cr = contentsRect();
     m_blockGutter->setGeometry(QRect(cr.left(), cr.top(), kBlockGutterWidth, cr.height()));
+
+    if (m_embeddedInScrollArea && event->size().width() != m_lastEmbeddedWidth) {
+        m_lastEmbeddedWidth = event->size().width();
+        if (m_embeddedHeightTimer) {
+            m_embeddedHeightTimer->start();
+        }
+    }
 }
 
 void MarkdownEditor::focusOutEvent(QFocusEvent* event)

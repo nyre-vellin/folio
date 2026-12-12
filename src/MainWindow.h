@@ -11,6 +11,7 @@ class BacklinksPanel;
 class FindReplaceBar;
 class MarkdownEditor;
 class PageHeaderWidget;
+class PageOptionsPopover;
 class SheetWidget;
 class VaultIndex;
 class VaultSidebar;
@@ -23,8 +24,10 @@ class QFileSystemWatcher;
 class QFrame;
 class QHBoxLayout;
 class QLabel;
-class QMenu;
 class QPushButton;
+class QRect;
+class QResizeEvent;
+class QScrollArea;
 class QSplitter;
 class QStackedWidget;
 class QTextBrowser;
@@ -48,6 +51,7 @@ public slots:
 protected:
     void closeEvent(QCloseEvent* event) override;
     void changeEvent(QEvent* event) override;
+    void resizeEvent(QResizeEvent* event) override;
 
 private slots:
     void onVaultChanged(const QString& vaultPath);
@@ -61,6 +65,7 @@ private slots:
     void onDocumentModificationChanged(bool modified);
     void onSheetModificationChanged(bool modified);
     void onCursorPositionChanged();
+    void onEditorCursorRectChanged(const QRect& rectInEditor);
     void onSheetActiveCellChanged(const QString& summary);
     void onSheetReloadedFromDisk(const QString& filePath);
     void onSheetViewModeChanged(bool boardActive);
@@ -70,6 +75,9 @@ private slots:
     void onBoardViewToggled(bool boardActive);
     void onSidebarToggled(bool visible);
     void onFullWidthToggled(bool fullWidth);
+    void onSmallTextToggled(bool smallText);
+    void onPageFontStyleSelected(NotionTheme::PageFontStyle style);
+    void onPageLockedToggled(bool locked);
     void onShowMenuBarToggled(bool visible);
     void onThemeModeSelected(NotionTheme::ThemeMode mode);
     void onAutoSaveToggled(bool enabled);
@@ -78,6 +86,7 @@ private slots:
     void onWatchedMarkdownFileChanged(const QString& path);
     void handleExternalMarkdownChange();
     void onFavoriteButtonClicked();
+    void onPageOptionsButtonClicked();
     void duplicateCurrentPage();
     void moveCurrentPageToTrash();
     void exportCurrentPageToHtml();
@@ -100,7 +109,7 @@ private slots:
     void resetEditorZoom();
     void createNoteFromTemplate();
     void createSheetFromTemplate();
-    void refreshBacklinksIfVisible();
+    void refreshBacklinks();
     bool saveCurrentFile();
 
 private:
@@ -114,9 +123,11 @@ private:
     void setupCentralWorkspace();
     void setupTopBar(QWidget* parent);
     void setupBacklinksDock();
-    void setupStatusBar();
+    void setupPageOptionsPopover();
+    void setupToastNotification();
     void restoreWindowState();
     void saveWindowState() const;
+    void applyEditorTypography();
     void applyEditorZoom(int zoomDelta);
     void applyPageWidthMode(bool fullWidth);
     void applyNotionChromeStyles();
@@ -124,10 +135,14 @@ private:
     void recordNavigation(const QString& canonicalPath);
     void updateBreadcrumbs();
     void updateFavoriteButtonState();
-    void updateMarkdownStatusLabel();
+    void updateEditedDateLabel();
+    void updateLockedBadgeState();
     void updateWindowTitle();
     void updateActionStates();
+    void showToast(const QString& message, int durationMs = 2600);
+    void repositionToast();
     [[nodiscard]] QString buildPreviewMarkdown() const;
+    [[nodiscard]] QString formattedEditedDateText() const;
     bool createAndOpenNote(const QString& dirPath, const QString& noteTitle);
     bool createAndOpenSheet(const QString& dirPath, const QString& sheetFileName);
     [[nodiscard]] bool isActiveDocumentModified() const;
@@ -141,6 +156,7 @@ private:
     static constexpr int kMaxZoomDelta = 14;
     static constexpr int kMaxNavHistory = 100;
     static constexpr int kCenteredPageMaxWidth = 860;
+    static constexpr int kBottomBreathingHeight = 240;
 
     VaultIndex* m_vaultIndex{nullptr};
     VaultSidebar* m_sidebar{nullptr};
@@ -151,18 +167,21 @@ private:
     QToolButton* m_navForwardBtn{nullptr};
     QWidget* m_breadcrumbContainer{nullptr};
     QHBoxLayout* m_breadcrumbLayout{nullptr};
+    QToolButton* m_lockedBadgeBtn{nullptr};
+    QLabel* m_editedDateLabel{nullptr};
     QToolButton* m_favoriteBtn{nullptr};
-    QToolButton* m_previewBtn{nullptr};
-    QToolButton* m_backlinksBtn{nullptr};
     QToolButton* m_pageMenuBtn{nullptr};
-    QMenu* m_pageOptionsMenu{nullptr};
+    PageOptionsPopover* m_pageOptionsPopover{nullptr};
 
     QStackedWidget* m_workspaceStack{nullptr};
     QWidget* m_editorCanvas{nullptr};
+    QScrollArea* m_pageScrollArea{nullptr};
+    QWidget* m_pageSheet{nullptr};
     QHBoxLayout* m_canvasRowLayout{nullptr};
     QWidget* m_pageColumn{nullptr};
     PageHeaderWidget* m_pageHeader{nullptr};
     MarkdownEditor* m_editor{nullptr};
+    QWidget* m_bottomBreathingSpace{nullptr};
     FindReplaceBar* m_findReplaceBar{nullptr};
     QTextBrowser* m_preview{nullptr};
     SheetWidget* m_sheetWidget{nullptr};
@@ -175,9 +194,14 @@ private:
     QFileSystemWatcher* m_mdFileWatcher{nullptr};
     QTimer* m_mdExternalChangeTimer{nullptr};
 
+    QLabel* m_toastLabel{nullptr};
+    QTimer* m_toastTimer{nullptr};
+
     QAction* m_openVaultAction{nullptr};
     QAction* m_toggleSidebarAction{nullptr};
     QAction* m_fullWidthAction{nullptr};
+    QAction* m_smallTextAction{nullptr};
+    QAction* m_lockPageAction{nullptr};
     QAction* m_showMenuBarAction{nullptr};
     QAction* m_autoSaveAction{nullptr};
     QActionGroup* m_themeActionGroup{nullptr};
@@ -217,11 +241,9 @@ private:
     QPushButton* m_welcomeNewDbBtn{nullptr};
     QPushButton* m_welcomeSearchBtn{nullptr};
 
-    QLabel* m_pathStatusLabel{nullptr};
-    QLabel* m_cursorStatusLabel{nullptr};
-
     MarkdownRenderer m_renderer;
     QString m_currentFilePath;
+    QString m_lastSheetSummary;
     QStringList m_navHistory;
     int m_navIndex{-1};
     bool m_navigatingHistory{false};
@@ -230,6 +252,8 @@ private:
     bool m_isLoadingFile{false};
     bool m_metadataDirty{false};
     bool m_fullWidthPage{false};
+    bool m_smallTextPage{false};
+    NotionTheme::PageFontStyle m_pageFontStyle{NotionTheme::PageFontStyle::Default};
     bool m_showMenuBar{false};
     bool m_autoSaveEnabled{false};
     bool m_promptingMdReload{false};
@@ -241,7 +265,6 @@ private:
     bool m_previewOpenedOnce{false};
     bool m_editorCanUndo{false};
     bool m_editorCanRedo{false};
-    qreal m_editorBasePointSize{11.5};
     int m_editorZoomDelta{0};
     int m_cachedWordCount{0};
     int m_cachedCharCount{0};

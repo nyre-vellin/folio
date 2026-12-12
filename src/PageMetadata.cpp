@@ -173,6 +173,10 @@ void parseYamlBlockLines(const QStringList& lines, PageMetadata& outMeta)
             const QString lowered = unquoteYamlScalar(rawValue).toLower();
             outMeta.favorite = (lowered == QStringLiteral("true") || lowered == QStringLiteral("yes")
                                 || lowered == QStringLiteral("1"));
+        } else if (key.compare(QStringLiteral("locked"), Qt::CaseInsensitive) == 0) {
+            const QString lowered = unquoteYamlScalar(rawValue).toLower();
+            outMeta.locked = (lowered == QStringLiteral("true") || lowered == QStringLiteral("yes")
+                              || lowered == QStringLiteral("1"));
         } else if (key.compare(QStringLiteral("tags"), Qt::CaseInsensitive) == 0) {
             if (rawValue.isEmpty()) {
                 readingTagsList = true;
@@ -211,6 +215,7 @@ bool PageMetadata::isEmpty() const noexcept
         && icon.trimmed().isEmpty()
         && cover.trimmed().isEmpty()
         && !favorite
+        && !locked
         && tags.isEmpty()
         && properties.isEmpty()
         && rawExtraLines.isEmpty();
@@ -291,6 +296,9 @@ QString PageMetadataIO::serializeDocument(const PageMetadata& meta, const QStrin
     }
     if (meta.favorite) {
         yaml.append(QStringLiteral("favorite: true"));
+    }
+    if (meta.locked) {
+        yaml.append(QStringLiteral("locked: true"));
     }
     if (!meta.tags.isEmpty()) {
         QStringList quotedTags;

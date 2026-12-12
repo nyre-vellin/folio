@@ -1,7 +1,9 @@
 #pragma once
 
+#include <QPair>
 #include <QString>
 #include <QStringList>
+#include <QVector>
 #include <QWidget>
 
 class SheetModel;
@@ -48,12 +50,14 @@ private:
     void addCardInGroup(const QString& targetGroupName);
     void editCardDetails(int sourceRow);
     void editCardTitle(int sourceRow);
+    void openCardDetailDialog(int sourceRow);
     void deleteCardRow(int sourceRow);
 
     SheetModel* m_model{nullptr};
     QScrollArea* m_scrollArea{nullptr};
     QWidget* m_boardCanvas{nullptr};
     QHBoxLayout* m_columnsLayout{nullptr};
+    QVector<QPair<QString, QScrollArea*>> m_columnScrollAreas;
 
     QString m_filterText;
     int m_groupColumn{-1};
