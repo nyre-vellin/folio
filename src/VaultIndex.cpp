@@ -25,7 +25,7 @@
 namespace {
 
 constexpr int kWatcherDebounceMs = 250;
-constexpr qsizetype kMaxWatchedFiles = 512;
+constexpr qsizetype kMaxWatchedFiles = 2048;
 
 struct SqliteStmt {
     sqlite3_stmt* handle{nullptr};
@@ -131,8 +131,7 @@ bool readIndexableContent(const QFileInfo& info, const QString& filePath, QStrin
     }
 
     if (SheetIO::isXlsxFile(fileName)) {
-        // Index .xlsx workbooks by filename/title with zero ZIP overhead during scans.
-        outContent.clear();
+        outContent = SheetIO::extractXlsxTextForIndex(filePath);
         return true;
     }
 
@@ -252,6 +251,7 @@ void VaultIndex::setVaultPath(const QString& vaultPath)
         m_watcher->addPath(canonical);
         runIncrementalScanAsync();
     } else {
+        emit scanStatusChanged(false);
         emit indexUpdated();
     }
 }
@@ -348,6 +348,9 @@ bool VaultIndex::initializeSchemaLocked()
         CREATE INDEX IF NOT EXISTS idx_notes_title_nocase
             ON notes(title COLLATE NOCASE);
 
+        CREATE INDEX IF NOT EXISTS idx_notes_display_title_nocase
+            ON notes(display_title COLLATE NOCASE);
+
         CREATE INDEX IF NOT EXISTS idx_links_target_nocase
             ON links(target_title COLLATE NOCASE);
 
@@ -359,14 +362,14 @@ bool VaultIndex::initializeSchemaLocked()
         return false;
     }
 
-    // Safe idempotent migration for caches created by v0.2–v0.5.
+    // Safe idempotent migration for caches created by v0.2–v0.6.
     const bool addedDisplay = execSql(m_db, "ALTER TABLE notes ADD COLUMN display_title TEXT NOT NULL DEFAULT '';");
     const bool addedIcon = execSql(m_db, "ALTER TABLE notes ADD COLUMN icon TEXT NOT NULL DEFAULT '';");
     const bool addedFav = execSql(m_db, "ALTER TABLE notes ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0;");
     if (addedDisplay || addedIcon || addedFav) {
-        // Force a one-time metadata backfill on next background scan.
         execSql(m_db, "UPDATE notes SET mtime = 0;");
     }
+    execSql(m_db, "CREATE INDEX IF NOT EXISTS idx_notes_display_title_nocase ON notes(display_title COLLATE NOCASE);");
     execSql(m_db, "CREATE INDEX IF NOT EXISTS idx_notes_favorite ON notes(favorite) WHERE favorite = 1;");
     return true;
 }
@@ -415,12 +418,16 @@ bool VaultIndex::upsertFileLocked(const QString& relPath,
             return false;
         }
 
+        const QString ftsTitle = (displayTitle.isEmpty() || displayTitle.compare(title, Qt::CaseInsensitive) == 0)
+            ? title
+            : (displayTitle + QLatin1Char(' ') + title);
+
         SqliteStmt insFts;
         if (!insFts.prepare(m_db, "INSERT INTO notes_fts(rel_path, title, content) VALUES(?1, ?2, ?3);")) {
             return false;
         }
         insFts.bindText(1, relPath);
-        insFts.bindText(2, title);
+        insFts.bindText(2, ftsTitle);
         insFts.bindText(3, content);
         if (sqlite3_step(insFts.handle) != SQLITE_DONE) {
             return false;
@@ -480,6 +487,26 @@ bool VaultIndex::deleteRelPathLocked(const QString& relPath)
     return runDelete("DELETE FROM notes WHERE rel_path = ?1;")
         && runDelete("DELETE FROM notes_fts WHERE rel_path = ?1;")
         && runDelete("DELETE FROM links WHERE source_path = ?1;");
+}
+
+QString VaultIndex::relativePathForInputLocked(const QString& absPath) const
+{
+    if (absPath.isEmpty() || m_vaultPath.isEmpty()) {
+        return {};
+    }
+
+    const QFileInfo info(absPath);
+    QString normalized = info.exists() ? info.canonicalFilePath() : QString{};
+    if (normalized.isEmpty()) {
+        const QString parentCanon = info.dir().exists() ? info.dir().canonicalPath() : info.absolutePath();
+        normalized = QDir::cleanPath(QDir(parentCanon).filePath(info.fileName()));
+    }
+
+    const QString relPath = QDir(m_vaultPath).relativeFilePath(normalized);
+    if (relPath.isEmpty() || relPath == QStringLiteral(".") || relPath.startsWith(QStringLiteral(".."))) {
+        return {};
+    }
+    return relPath;
 }
 
 void VaultIndex::indexSingleFile(const QString& absFilePath)
@@ -557,13 +584,58 @@ void VaultIndex::removeSingleFile(const QString& absFilePath)
             return;
         }
 
-        const QString relPath = QDir(m_vaultPath).relativeFilePath(absFilePath);
-        if (relPath.isEmpty() || relPath.startsWith(QStringLiteral(".."))) {
+        const QString relPath = relativePathForInputLocked(absFilePath);
+        if (relPath.isEmpty()) {
             return;
         }
 
         if (execSql(m_db, "BEGIN IMMEDIATE;")) {
             if (deleteRelPathLocked(relPath)) {
+                changed = execSql(m_db, "COMMIT;");
+            } else {
+                execSql(m_db, "ROLLBACK;");
+            }
+        }
+    }
+
+    if (changed) {
+        emit indexUpdated();
+    }
+}
+
+void VaultIndex::removeDirectoryPrefix(const QString& absDirPath)
+{
+    if (absDirPath.isEmpty()) {
+        return;
+    }
+
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (!m_db || m_vaultPath.isEmpty()) {
+            return;
+        }
+
+        const QString relDir = relativePathForInputLocked(absDirPath);
+        if (relDir.isEmpty()) {
+            return;
+        }
+
+        const QString likePrefix = escapeLikePattern(relDir) + QStringLiteral("/%");
+        auto runPrefixDelete = [this, &likePrefix](const char* sql) {
+            SqliteStmt stmt;
+            if (!stmt.prepare(m_db, sql)) {
+                return false;
+            }
+            stmt.bindText(1, likePrefix);
+            return sqlite3_step(stmt.handle) == SQLITE_DONE;
+        };
+
+        if (execSql(m_db, "BEGIN IMMEDIATE;")) {
+            const bool ok = runPrefixDelete("DELETE FROM notes WHERE rel_path LIKE ?1 ESCAPE '\\';")
+                && runPrefixDelete("DELETE FROM notes_fts WHERE rel_path LIKE ?1 ESCAPE '\\';")
+                && runPrefixDelete("DELETE FROM links WHERE source_path LIKE ?1 ESCAPE '\\';");
+            if (ok) {
                 changed = execSql(m_db, "COMMIT;");
             } else {
                 execSql(m_db, "ROLLBACK;");
@@ -640,7 +712,6 @@ void VaultIndex::updateWatchedPaths(const QStringList& directories, const QStrin
 
 void VaultIndex::runIncrementalScanAsync()
 {
-    // Prune completed futures to keep m_activeScans bounded.
     m_activeScans.erase(
         std::remove_if(m_activeScans.begin(), m_activeScans.end(), [](const QFuture<void>& f) {
             return !f.isValid() || f.isFinished();
@@ -651,6 +722,7 @@ void VaultIndex::runIncrementalScanAsync()
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         if (!m_db || m_vaultPath.isEmpty()) {
+            emit scanStatusChanged(false);
             return;
         }
         vaultToScan = m_vaultPath;
@@ -664,11 +736,25 @@ void VaultIndex::runIncrementalScanAsync()
             return m_abortRequested.load() || m_generation.load() != expectedGen;
         };
 
+        auto finishStatusIfCurrent = [this, expectedGen]() {
+            if (!m_abortRequested.load() && m_generation.load() == expectedGen) {
+                QMetaObject::invokeMethod(
+                    this,
+                    [this, expectedGen]() {
+                        if (!m_abortRequested.load() && m_generation.load() == expectedGen) {
+                            emit scanStatusChanged(false);
+                        }
+                    },
+                    Qt::QueuedConnection);
+            }
+        };
+
         // Step 1: Load existing (rel_path -> mtime) map from SQLite.
         QHash<QString, qint64> indexedMtimes;
         {
             std::lock_guard<std::mutex> lock(m_mutex);
             if (!m_db || m_vaultPath != vaultToScan || isCancelled()) {
+                finishStatusIfCurrent();
                 return;
             }
             SqliteStmt stmt;
@@ -695,6 +781,7 @@ void VaultIndex::runIncrementalScanAsync()
 
         while (it.hasNext()) {
             if (isCancelled()) {
+                finishStatusIfCurrent();
                 return;
             }
 
@@ -750,6 +837,7 @@ void VaultIndex::runIncrementalScanAsync()
         }
 
         if (isCancelled()) {
+            finishStatusIfCurrent();
             return;
         }
 
@@ -790,6 +878,7 @@ void VaultIndex::runIncrementalScanAsync()
         }
 
         if (isCancelled()) {
+            finishStatusIfCurrent();
             return;
         }
 
@@ -912,7 +1001,7 @@ QVector<VaultIndex::SearchResult> VaultIndex::search(const QString& query, int l
         }
     }
 
-    // Tier 3: SQLite FTS5 content matches (Markdown text & CSV cells) with BM25 ranking.
+    // Tier 3: SQLite FTS5 content matches (Markdown text, CSV, and XLSX cells) with BM25 ranking.
     if (results.size() < limit) {
         const QString ftsQuery = buildFtsQuery(trimmed);
         if (!ftsQuery.isEmpty()) {
@@ -983,6 +1072,34 @@ QVector<VaultIndex::PageSummary> VaultIndex::favoriteNotes() const
     return items;
 }
 
+QVector<VaultIndex::PageSummary> VaultIndex::allPages() const
+{
+    QVector<PageSummary> items;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_db || m_vaultPath.isEmpty()) {
+        return items;
+    }
+
+    const QDir vaultDir(m_vaultPath);
+    SqliteStmt stmt;
+    if (stmt.prepare(
+            m_db,
+            "SELECT rel_path, CASE WHEN display_title != '' THEN display_title ELSE title END, icon, favorite "
+            "FROM notes "
+            "ORDER BY CASE WHEN display_title != '' THEN display_title ELSE title END COLLATE NOCASE ASC;")) {
+        while (sqlite3_step(stmt.handle) == SQLITE_ROW) {
+            PageSummary s;
+            s.relPath = stmt.columnText(0);
+            s.absPath = vaultDir.filePath(s.relPath);
+            s.displayTitle = stmt.columnText(1);
+            s.icon = stmt.columnText(2);
+            s.favorite = (sqlite3_column_int(stmt.handle, 3) != 0);
+            items.append(std::move(s));
+        }
+    }
+    return items;
+}
+
 QHash<QString, VaultIndex::PageSummary> VaultIndex::pageSummariesByAbsPath() const
 {
     QHash<QString, PageSummary> map;
@@ -1029,7 +1146,11 @@ bool VaultIndex::hasExactTitleMatch(const QString& title) const
     SqliteStmt stmt;
     if (!stmt.prepare(
             m_db,
-            "SELECT 1 FROM notes WHERE title = ?1 COLLATE NOCASE OR rel_path = ?1 COLLATE NOCASE LIMIT 1;")) {
+            "SELECT 1 FROM notes "
+            "WHERE title = ?1 COLLATE NOCASE "
+            "   OR display_title = ?1 COLLATE NOCASE "
+            "   OR rel_path = ?1 COLLATE NOCASE "
+            "LIMIT 1;")) {
         return false;
     }
     stmt.bindText(1, normalized);
@@ -1052,7 +1173,6 @@ QString VaultIndex::resolveWikilinkTarget(const QString& targetTitle) const
 
     // Explicit sheet targets such as [[Budget.xlsx]], [[finance/Budget.xlsx]], or [[Tasks.csv]].
     if (SheetIO::isSheetFile(cleaned)) {
-        // 1a. Exact relative path match.
         {
             SqliteStmt stmt;
             if (stmt.prepare(m_db, "SELECT rel_path FROM notes WHERE rel_path = ?1 COLLATE NOCASE LIMIT 1;")) {
@@ -1063,7 +1183,6 @@ QString VaultIndex::resolveWikilinkTarget(const QString& targetTitle) const
             }
         }
 
-        // 1b. Title (filename) match anywhere in the vault, preferring shallowest path.
         {
             SqliteStmt stmt;
             if (stmt.prepare(
@@ -1078,7 +1197,6 @@ QString VaultIndex::resolveWikilinkTarget(const QString& targetTitle) const
             }
         }
 
-        // 1c. Suffix relative path match (e.g., [[sub/Budget.xlsx]]).
         {
             SqliteStmt stmt;
             if (stmt.prepare(
@@ -1108,14 +1226,14 @@ QString VaultIndex::resolveWikilinkTarget(const QString& targetTitle) const
         }
     }
 
-    // 2. Case-insensitive Markdown note title match (preferring shallowest path on ties).
+    // 2. Case-insensitive Markdown filename OR YAML display_title match (preferring shallowest path).
     {
         SqliteStmt stmt;
         if (stmt.prepare(
                 m_db,
                 "SELECT rel_path FROM notes "
-                "WHERE title = ?1 COLLATE NOCASE "
-                "ORDER BY LENGTH(rel_path) ASC LIMIT 1;")) {
+                "WHERE title = ?1 COLLATE NOCASE OR display_title = ?1 COLLATE NOCASE "
+                "ORDER BY (LOWER(title) = LOWER(?1)) DESC, LENGTH(rel_path) ASC LIMIT 1;")) {
             stmt.bindText(1, cleaned);
             if (sqlite3_step(stmt.handle) == SQLITE_ROW) {
                 return vaultDir.filePath(stmt.columnText(0));
@@ -1160,18 +1278,35 @@ QVector<VaultIndex::BacklinkItem> VaultIndex::backlinksForNote(const QString& no
     const QString fileName = info.fileName();
     const QString relNoExt = stripKnownExtension(relPath);
 
+    QString displayTitle = baseTitle;
+    {
+        SqliteStmt titleStmt;
+        if (titleStmt.prepare(m_db, "SELECT display_title FROM notes WHERE rel_path = ?1 LIMIT 1;")) {
+            titleStmt.bindText(1, relPath);
+            if (sqlite3_step(titleStmt.handle) == SQLITE_ROW) {
+                const QString dt = titleStmt.columnText(0).trimmed();
+                if (!dt.isEmpty()) {
+                    displayTitle = dt;
+                }
+            }
+        }
+    }
+
     SqliteStmt stmt;
     if (!stmt.prepare(
             m_db,
-            "SELECT l.source_path, n.title, l.context_snippet "
+            "SELECT l.source_path, "
+            "       CASE WHEN n.display_title != '' THEN n.display_title ELSE n.title END, "
+            "       l.context_snippet "
             "FROM links l "
             "JOIN notes n ON n.rel_path = l.source_path "
             "WHERE (l.target_title = ?1 COLLATE NOCASE "
             "       OR l.target_title = ?2 COLLATE NOCASE "
             "       OR l.target_title = ?3 COLLATE NOCASE "
-            "       OR l.target_title = ?4 COLLATE NOCASE) "
-            "  AND l.source_path != ?5 "
-            "ORDER BY n.title COLLATE NOCASE ASC;")) {
+            "       OR l.target_title = ?4 COLLATE NOCASE "
+            "       OR l.target_title = ?5 COLLATE NOCASE) "
+            "  AND l.source_path != ?4 "
+            "ORDER BY 2 COLLATE NOCASE ASC;")) {
         return items;
     }
 
@@ -1179,7 +1314,7 @@ QVector<VaultIndex::BacklinkItem> VaultIndex::backlinksForNote(const QString& no
     stmt.bindText(2, fileName);
     stmt.bindText(3, relNoExt);
     stmt.bindText(4, relPath);
-    stmt.bindText(5, relPath);
+    stmt.bindText(5, displayTitle);
 
     while (sqlite3_step(stmt.handle) == SQLITE_ROW) {
         BacklinkItem item;
@@ -1225,16 +1360,19 @@ QVector<VaultIndex::ExtractedLink> VaultIndex::extractWikilinks(const QString& c
         }
 
         if (const QRegularExpressionMatch openMatch = fenceOpenRegex.match(line); openMatch.hasMatch()) {
-            fenceState = openMatch.captured(1).startsWith(QLatin1Char('`'))
-                ? FenceState::Backtick
-                : FenceState::Tilde;
-            continue;
+            const QString marker = openMatch.captured(1);
+            const QString rest = line.mid(openMatch.capturedEnd(1));
+            const bool isBacktick = marker.startsWith(QLatin1Char('`'));
+            // Only treat as opening a multi-line fence when not immediately closed inline on the same line.
+            if (!(isBacktick && rest.contains(marker))) {
+                fenceState = isBacktick ? FenceState::Backtick : FenceState::Tilde;
+                continue;
+            }
         }
 
         const qsizetype len = line.size();
         qsizetype i = 0;
         while (i < len) {
-            // Skip inline code spans (`...` or ``...``).
             if (line.at(i) == QLatin1Char('`')) {
                 qsizetype tickCount = 0;
                 while (i + tickCount < len && line.at(i + tickCount) == QLatin1Char('`')) {

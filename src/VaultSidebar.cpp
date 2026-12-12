@@ -5,11 +5,16 @@
 #include "PageMetadata.h"
 #include "SheetIO.h"
 #include "TrashDialog.h"
+#include "UiUtils.h"
 
 #include <QAbstractItemView>
 #include <QAction>
 #include <QColor>
+#include <QCryptographicHash>
 #include <QDir>
+#include <QDragEnterEvent>
+#include <QDragMoveEvent>
+#include <QDropEvent>
 #include <QEvent>
 #include <QFile>
 #include <QFileDialog>
@@ -26,10 +31,12 @@
 #include <QListWidgetItem>
 #include <QMenu>
 #include <QMessageBox>
+#include <QMimeData>
 #include <QPainter>
 #include <QPalette>
 #include <QPushButton>
 #include <QSaveFile>
+#include <QSet>
 #include <QSettings>
 #include <QSignalBlocker>
 #include <QSizePolicy>
@@ -37,35 +44,62 @@
 #include <QStackedWidget>
 #include <QStyle>
 #include <QStyledItemDelegate>
+#include <QTimer>
 #include <QToolButton>
 #include <QTreeView>
+#include <QUrl>
 #include <QVBoxLayout>
 
 #include <algorithm>
+#include <utility>
 
 namespace {
 constexpr auto kSettingsVaultPathKey = "vault/lastPath";
 constexpr int kFavoritePathRole = Qt::UserRole + 1;
 
-// Filters out internal vault folders (_trash, _templates) and dotfiles strictly inside the vault root,
-// while always accepting ancestor directories so QFileSystemModel's root index remains valid.
+QString expandedSettingsKeyForVault(const QString& vaultPath)
+{
+    const QByteArray hash = QCryptographicHash::hash(vaultPath.toUtf8(), QCryptographicHash::Sha256)
+                                .toHex()
+                                .left(16);
+    return QStringLiteral("vault/expanded_%1").arg(QString::fromLatin1(hash));
+}
+
+// Filters out internal vault folders (_trash, _templates, assets) and dotfiles strictly inside the vault root,
+// while sorting folders first and pages by YAML displayTitle.
 class VaultTreeFilterProxy final : public QSortFilterProxyModel
 {
 public:
-    explicit VaultTreeFilterProxy(QFileSystemModel* fsModel, QObject* parent = nullptr)
+    VaultTreeFilterProxy(QFileSystemModel* fsModel,
+                         const QHash<QString, VaultIndex::PageSummary>* metaCache,
+                         QObject* parent = nullptr)
         : QSortFilterProxyModel(parent)
         , m_fsModel(fsModel)
+        , m_metaCache(metaCache)
     {
     }
 
     void setVaultRoot(const QString& canonicalVaultRoot)
     {
-        m_vaultPrefix = canonicalVaultRoot.isEmpty()
+        const QString nextPrefix = canonicalVaultRoot.isEmpty()
             ? QString{}
             : (canonicalVaultRoot.endsWith(QLatin1Char('/'))
                    ? canonicalVaultRoot
                    : canonicalVaultRoot + QLatin1Char('/'));
+
+#if QT_VERSION >= QT_VERSION_CHECK(6, 10, 0)
+        beginFilterChange();
+        m_vaultPrefix = nextPrefix;
+        endFilterChange();
+#else
+        m_vaultPrefix = nextPrefix;
         invalidateFilter();
+#endif
+    }
+
+    void resortByMetadata()
+    {
+        invalidate();
     }
 
 protected:
@@ -92,19 +126,106 @@ protected:
         if (name == QStringLiteral("_trash") || name == QStringLiteral("_templates")) {
             return false;
         }
+        if (m_fsModel->isDir(idx) && name == QStringLiteral("assets")
+            && QFileInfo(path).absolutePath() + QLatin1Char('/') == m_vaultPrefix) {
+            return false;
+        }
 
         return true;
     }
 
+    bool lessThan(const QModelIndex& sourceLeft, const QModelIndex& sourceRight) const override
+    {
+        if (!m_fsModel) {
+            return QSortFilterProxyModel::lessThan(sourceLeft, sourceRight);
+        }
+
+        const bool leftIsDir = m_fsModel->isDir(sourceLeft);
+        const bool rightIsDir = m_fsModel->isDir(sourceRight);
+        if (leftIsDir != rightIsDir) {
+            return leftIsDir;
+        }
+
+        auto labelFor = [this](const QModelIndex& idx, bool isDir) -> QString {
+            QString name = m_fsModel->fileName(idx);
+            if (!isDir) {
+                if (m_metaCache) {
+                    const auto it = m_metaCache->constFind(m_fsModel->filePath(idx));
+                    if (it != m_metaCache->constEnd() && !it->displayTitle.isEmpty()) {
+                        return it->displayTitle;
+                    }
+                }
+                if (name.endsWith(QStringLiteral(".md"), Qt::CaseInsensitive)) {
+                    name.chop(3);
+                }
+            }
+            return name;
+        };
+
+        return labelFor(sourceLeft, leftIsDir).compare(labelFor(sourceRight, rightIsDir), Qt::CaseInsensitive) < 0;
+    }
+
 private:
     QFileSystemModel* m_fsModel{nullptr};
+    const QHash<QString, VaultIndex::PageSummary>* m_metaCache{nullptr};
     QString m_vaultPrefix;
 };
 
-// Custom Notion-style tree row renderer:
-// - Hides ".md" file extensions so pages look like clean Notion pages
-// - Displays page emoji icon from SQLite cache or crisp HiDPI vector icons
-// - Draws warm rounded Notion hover & selection pills (no harsh Breeze blue bars)
+// QTreeView subclass supporting drag-and-drop moving of pages/folders within the workspace.
+class VaultTreeView final : public QTreeView
+{
+public:
+    explicit VaultTreeView(QWidget* parent = nullptr)
+        : QTreeView(parent)
+    {
+        setDragEnabled(true);
+        setAcceptDrops(true);
+        setDropIndicatorShown(true);
+        setDragDropMode(QAbstractItemView::DragDrop);
+        setDefaultDropAction(Qt::MoveAction);
+    }
+
+    void setDropHandler(std::function<void(const QList<QUrl>&, const QModelIndex&)> handler)
+    {
+        m_dropHandler = std::move(handler);
+    }
+
+protected:
+    void dragEnterEvent(QDragEnterEvent* event) override
+    {
+        if (event->mimeData() && event->mimeData()->hasUrls()) {
+            event->acceptProposedAction();
+            return;
+        }
+        QTreeView::dragEnterEvent(event);
+    }
+
+    void dragMoveEvent(QDragMoveEvent* event) override
+    {
+        if (event->mimeData() && event->mimeData()->hasUrls()) {
+            event->acceptProposedAction();
+            return;
+        }
+        QTreeView::dragMoveEvent(event);
+    }
+
+    void dropEvent(QDropEvent* event) override
+    {
+        if (event->mimeData() && event->mimeData()->hasUrls() && m_dropHandler) {
+            const QModelIndex dropTarget = indexAt(event->position().toPoint());
+            const QList<QUrl> urls = event->mimeData()->urls();
+            event->acceptProposedAction();
+            m_dropHandler(urls, dropTarget);
+            return;
+        }
+        QTreeView::dropEvent(event);
+    }
+
+private:
+    std::function<void(const QList<QUrl>&, const QModelIndex&)> m_dropHandler;
+};
+
+// Custom Notion-style tree row renderer.
 class NotionTreeDelegate final : public QStyledItemDelegate
 {
 public:
@@ -148,7 +269,6 @@ public:
         painter->save();
         painter->setRenderHint(QPainter::Antialiasing, true);
 
-        // Warm rounded Notion row pill background.
         const QRect pillRect = option.rect.adjusted(2, 1, -2, -1);
         if (selected) {
             painter->setPen(Qt::NoPen);
@@ -234,6 +354,21 @@ QPushButton* makeSidebarNavButton(const QString& text, const QString& tooltip, Q
     return btn;
 }
 
+QString nextDefaultNoteTitle(const QString& dirPath)
+{
+    const QDir dir(dirPath);
+    if (!QFileInfo::exists(dir.filePath(QStringLiteral("Untitled.md")))) {
+        return QStringLiteral("Untitled");
+    }
+    for (int i = 2; i < 1000; ++i) {
+        const QString candidate = QStringLiteral("Untitled %1").arg(i);
+        if (!QFileInfo::exists(dir.filePath(candidate + QStringLiteral(".md")))) {
+            return candidate;
+        }
+    }
+    return QStringLiteral("Untitled");
+}
+
 } // namespace
 
 VaultSidebar::VaultSidebar(QWidget* parent)
@@ -247,9 +382,6 @@ VaultSidebar::VaultSidebar(QWidget* parent)
     rootLayout->setContentsMargins(0, 0, 0, 0);
     rootLayout->setSpacing(0);
 
-    // -------------------------------------------------------------------------
-    // Notion Workspace Header ([F] Monogram + Workspace Name + Switcher)
-    // -------------------------------------------------------------------------
     auto* headerWidget = new QWidget(this);
     auto* headerLayout = new QHBoxLayout(headerWidget);
     headerLayout->setContentsMargins(12, 10, 8, 8);
@@ -286,9 +418,7 @@ VaultSidebar::VaultSidebar(QWidget* parent)
     m_stack = new QStackedWidget(this);
     rootLayout->addWidget(m_stack, 1);
 
-    // -------------------------------------------------------------------------
     // Page 0: Empty state
-    // -------------------------------------------------------------------------
     auto* emptyPage = new QWidget(m_stack);
     auto* emptyLayout = new QVBoxLayout(emptyPage);
     emptyLayout->setContentsMargins(18, 32, 18, 18);
@@ -310,9 +440,7 @@ VaultSidebar::VaultSidebar(QWidget* parent)
 
     m_stack->addWidget(emptyPage);
 
-    // -------------------------------------------------------------------------
     // Page 1: Notion Workspace Sidebar
-    // -------------------------------------------------------------------------
     auto* workspacePage = new QWidget(m_stack);
     auto* workspaceLayout = new QVBoxLayout(workspacePage);
     workspaceLayout->setContentsMargins(8, 2, 8, 8);
@@ -348,7 +476,7 @@ VaultSidebar::VaultSidebar(QWidget* parent)
     workspaceLayout->addWidget(m_templatesNavBtn);
     workspaceLayout->addSpacing(8);
 
-    // FAVORITES section (SQLite-backed, zero GUI-thread disk scan)
+    // FAVORITES section
     m_favoritesSection = new QWidget(workspacePage);
     auto* favLayout = new QVBoxLayout(m_favoritesSection);
     favLayout->setContentsMargins(0, 0, 0, 8);
@@ -403,19 +531,23 @@ VaultSidebar::VaultSidebar(QWidget* parent)
     pagesHeaderRow->addWidget(m_addPageInlineBtn);
     workspaceLayout->addLayout(pagesHeaderRow);
 
-    // File tree backed by QFileSystemModel + safe filter proxy + NotionTreeDelegate
+    // File tree backed by QFileSystemModel + safe filter proxy + NotionTreeDelegate + drag-and-drop
     m_model = new QFileSystemModel(this);
     m_model->setFilter(QDir::AllDirs | QDir::Files | QDir::NoDotAndDotDot);
     m_model->setNameFilters(
         QStringList{QStringLiteral("*.md"), QStringLiteral("*.csv"), QStringLiteral("*.xlsx")});
     m_model->setNameFilterDisables(false);
 
-    auto* proxy = new VaultTreeFilterProxy(m_model, this);
+    auto* proxy = new VaultTreeFilterProxy(m_model, &m_pageMetaCache, this);
     proxy->setSourceModel(m_model);
     proxy->setDynamicSortFilter(true);
     m_proxyModel = proxy;
 
-    m_treeView = new QTreeView(workspacePage);
+    auto* tree = new VaultTreeView(workspacePage);
+    tree->setDropHandler([this](const QList<QUrl>& urls, const QModelIndex& dropTarget) {
+        handleDroppedUrls(urls, dropTarget);
+    });
+    m_treeView = tree;
     m_treeView->setModel(m_proxyModel);
     m_treeView->setItemDelegate(new NotionTreeDelegate(m_model, m_proxyModel, &m_pageMetaCache, m_treeView));
     m_treeView->setFrameShape(QFrame::NoFrame);
@@ -439,6 +571,19 @@ VaultSidebar::VaultSidebar(QWidget* parent)
             &QTreeView::customContextMenuRequested,
             this,
             &VaultSidebar::onCustomContextMenuRequested);
+    connect(m_treeView, &QTreeView::expanded, this, [this](const QModelIndex&) {
+        if (!m_restoringExpansion) {
+            saveExpandedDirs();
+        }
+    });
+    connect(m_treeView, &QTreeView::collapsed, this, [this](const QModelIndex&) {
+        if (!m_restoringExpansion) {
+            saveExpandedDirs();
+        }
+    });
+    connect(m_model, &QFileSystemModel::directoryLoaded, this, [this](const QString&) {
+        restoreExpandedDirs();
+    });
 
     workspaceLayout->addWidget(m_treeView, 1);
 
@@ -470,6 +615,11 @@ void VaultSidebar::setVaultIndex(VaultIndex* index)
     if (m_vaultIndex) {
         connect(m_vaultIndex, &VaultIndex::indexUpdated, this, &VaultSidebar::refreshFavorites);
     }
+}
+
+void VaultSidebar::setBeforeModifyPathCheck(std::function<bool(const QString& targetPath)> check)
+{
+    m_beforeModifyCheck = std::move(check);
 }
 
 QString VaultSidebar::vaultPath() const noexcept
@@ -547,6 +697,7 @@ void VaultSidebar::setVaultPath(const QString& path)
     refreshTrashCount();
     emit vaultChanged(m_vaultPath);
     refreshFavorites();
+    QTimer::singleShot(100, this, &VaultSidebar::restoreExpandedDirs);
 }
 
 void VaultSidebar::openVaultDialog()
@@ -574,13 +725,15 @@ void VaultSidebar::createNewNote()
     }
 
     const QString dirPath = targetDirectory();
+    const QString defaultTitle = nextDefaultNoteTitle(dirPath);
+
     bool ok = false;
     QString rawName = QInputDialog::getText(
         this,
         tr("New Page"),
         tr("Page title:"),
         QLineEdit::Normal,
-        tr("Untitled"),
+        defaultTitle,
         &ok);
 
     if (!ok) {
@@ -588,7 +741,7 @@ void VaultSidebar::createNewNote()
     }
 
     rawName = rawName.trimmed();
-    if (!isValidEntryName(rawName)) {
+    if (!UiUtils::isValidEntryName(rawName)) {
         QMessageBox::warning(
             this,
             tr("Invalid Page Name"),
@@ -612,7 +765,7 @@ void VaultSidebar::createNewNote()
 
     PageMetadata meta;
     meta.title = QFileInfo(fileName).completeBaseName();
-    const QString initialContent = PageMetadataIO::serializeDocument(meta, QStringLiteral("\n"));
+    const QString initialContent = PageMetadataIO::serializeDocument(meta, QString{});
 
     QSaveFile file(fullPath);
     if (!file.open(QIODevice::WriteOnly | QIODevice::Text)) {
@@ -666,7 +819,7 @@ void VaultSidebar::createNewFolder()
     }
 
     folderName = folderName.trimmed();
-    if (!isValidEntryName(folderName)) {
+    if (!UiUtils::isValidEntryName(folderName)) {
         QMessageBox::warning(
             this,
             tr("Invalid Folder Name"),
@@ -738,8 +891,8 @@ void VaultSidebar::refreshFavorites()
         return;
     }
 
-    // Ultra-fast O(1) SQLite query (< 0.1 ms, zero GUI-thread disk I/O).
     m_pageMetaCache = m_vaultIndex->pageSummariesByAbsPath();
+    static_cast<VaultTreeFilterProxy*>(m_proxyModel)->resortByMetadata();
     const QVector<VaultIndex::PageSummary> favorites = m_vaultIndex->favoriteNotes();
 
     const NotionPalette np = NotionTheme::paletteFor(palette());
@@ -788,10 +941,14 @@ void VaultSidebar::refreshTrashCount()
 
 void VaultSidebar::changeEvent(QEvent* event)
 {
-    static const void* inCall = nullptr;
-    if (inCall == this) return;
-    struct Guard { const void*& p; const void* prev; ~Guard() { p = prev; } } guard{inCall, inCall};
-    inCall = this;
+    if (m_inChangeEvent) {
+        return;
+    }
+    m_inChangeEvent = true;
+    struct Guard {
+        bool& f;
+        ~Guard() { f = false; }
+    } guard{m_inChangeEvent};
 
     QWidget::changeEvent(event);
     if (event->type() == QEvent::PaletteChange || event->type() == QEvent::ApplicationPaletteChange) {
@@ -878,24 +1035,16 @@ void VaultSidebar::onCustomContextMenuRequested(const QPoint& pos)
             connect(dupAction, &QAction::triggered, this, [this, itemPath]() {
                 duplicateFile(itemPath);
             });
-
-            menu.addSeparator();
-            QAction* trashAction = menu.addAction(tr("Move to Trash"));
-            connect(trashAction, &QAction::triggered, this, [this, itemPath]() {
-                moveFileToTrash(itemPath);
-            });
         }
+
+        menu.addSeparator();
+        QAction* trashAction = menu.addAction(isDir ? tr("Move Folder to Trash") : tr("Move to Trash"));
+        connect(trashAction, &QAction::triggered, this, [this, itemPath]() {
+            movePathToTrash(itemPath);
+        });
     }
 
     menu.exec(m_treeView->viewport()->mapToGlobal(pos));
-}
-
-bool VaultSidebar::isValidEntryName(const QString& name)
-{
-    if (name.isEmpty() || name == QStringLiteral(".") || name == QStringLiteral("..")) {
-        return false;
-    }
-    return !name.contains(QLatin1Char('/')) && !name.contains(QLatin1Char('\\'));
 }
 
 QModelIndex VaultSidebar::mapToSource(const QModelIndex& proxyIndex) const
@@ -922,7 +1071,7 @@ void VaultSidebar::emitIfSupportedFile(const QModelIndex& proxyIndex)
     }
 
     const QString path = m_model->filePath(srcIdx);
-    if (path.endsWith(QStringLiteral(".md"), Qt::CaseInsensitive) || SheetIO::isSheetFile(path)) {
+    if (UiUtils::isSupportedDocumentFile(path)) {
         emit fileSelected(path);
     }
 }
@@ -935,6 +1084,10 @@ void VaultSidebar::renamePath(const QString& targetPath)
     }
 
     const QString oldCanonical = info.canonicalFilePath();
+    if (m_beforeModifyCheck && !m_beforeModifyCheck(oldCanonical)) {
+        return;
+    }
+
     const bool isDir = info.isDir();
     const QString currentName = isDir ? info.fileName() : info.completeBaseName();
     const QString ext = isDir ? QString{} : info.suffix();
@@ -953,7 +1106,7 @@ void VaultSidebar::renamePath(const QString& targetPath)
     }
 
     newName = newName.trimmed();
-    if (!isValidEntryName(newName)) {
+    if (!UiUtils::isValidEntryName(newName)) {
         QMessageBox::warning(
             this,
             tr("Invalid Name"),
@@ -997,25 +1150,8 @@ void VaultSidebar::duplicateFile(const QString& filePath)
         return;
     }
 
-    const QDir dir = info.absoluteDir();
-    const QString base = info.completeBaseName();
-    const QString ext = info.suffix();
-
-    QString destPath;
-    for (int i = 1; i < 1000; ++i) {
-        const QString suffix = (i == 1)
-            ? QStringLiteral(" (Copy)")
-            : QStringLiteral(" (Copy %1)").arg(i);
-        const QString candidate = ext.isEmpty()
-            ? dir.filePath(base + suffix)
-            : dir.filePath(base + suffix + QLatin1Char('.') + ext);
-        if (!QFileInfo::exists(candidate)) {
-            destPath = candidate;
-            break;
-        }
-    }
-
-    if (destPath.isEmpty() || !QFile::copy(info.canonicalFilePath(), destPath)) {
+    const QString destPath = UiUtils::uniqueFilePath(info.canonicalFilePath(), QStringLiteral("Copy"));
+    if (destPath == info.canonicalFilePath() || !QFile::copy(info.canonicalFilePath(), destPath)) {
         QMessageBox::critical(
             this,
             tr("Duplicate Failed"),
@@ -1029,22 +1165,125 @@ void VaultSidebar::duplicateFile(const QString& filePath)
     emit fileSelected(canonicalCopy);
 }
 
-void VaultSidebar::moveFileToTrash(const QString& filePath)
+void VaultSidebar::movePathToTrash(const QString& targetPath)
 {
-    const QFileInfo info(filePath);
-    if (!info.exists() || !info.isFile()) {
+    const QFileInfo info(targetPath);
+    if (!info.exists()) {
         return;
     }
 
     const QString canonical = info.canonicalFilePath();
+    const bool isDir = info.isDir();
+
+    if (isDir) {
+        const QMessageBox::StandardButton choice = QMessageBox::question(
+            this,
+            tr("Move Folder to Trash"),
+            tr("Move folder \"%1\" and its contents to local Trash (_trash/)?").arg(info.fileName()),
+            QMessageBox::Yes | QMessageBox::Cancel,
+            QMessageBox::Yes);
+        if (choice != QMessageBox::Yes) {
+            return;
+        }
+    }
+
+    if (m_beforeModifyCheck && !m_beforeModifyCheck(canonical)) {
+        return;
+    }
+
     QString err;
-    if (!TrashDialog::moveFileToTrash(m_vaultPath, canonical, nullptr, &err)) {
+    if (!TrashDialog::movePathToTrash(m_vaultPath, canonical, nullptr, &err)) {
         QMessageBox::critical(this, tr("Move to Trash Failed"), err);
         return;
     }
 
     refreshTrashCount();
-    emit fileMovedToTrash(canonical);
+    emit fileMovedToTrash(canonical, isDir);
+}
+
+void VaultSidebar::handleDroppedUrls(const QList<QUrl>& urls, const QModelIndex& dropTargetProxyIndex)
+{
+    if (!hasOpenVault() || urls.isEmpty()) {
+        return;
+    }
+
+    QString destDir = m_vaultPath;
+    if (dropTargetProxyIndex.isValid()) {
+        const QModelIndex srcIdx = mapToSource(dropTargetProxyIndex);
+        if (srcIdx.isValid()) {
+            const QString targetPath = m_model->filePath(srcIdx);
+            destDir = m_model->isDir(srcIdx) ? targetPath : QFileInfo(targetPath).absolutePath();
+        }
+    }
+
+    const QString canonDestDir = QFileInfo(destDir).canonicalFilePath();
+    if (canonDestDir.isEmpty()
+        || (canonDestDir != m_vaultPath && !canonDestDir.startsWith(m_vaultPath + QLatin1Char('/')))) {
+        return;
+    }
+
+    for (const QUrl& url : urls) {
+        if (!url.isLocalFile()) {
+            continue;
+        }
+        const QFileInfo srcInfo(url.toLocalFile());
+        if (!srcInfo.exists()) {
+            continue;
+        }
+
+        const QString srcCanon = srcInfo.canonicalFilePath();
+        if (srcCanon == m_vaultPath) {
+            continue;
+        }
+
+        const bool isInsideVault = srcCanon.startsWith(m_vaultPath + QLatin1Char('/'));
+        if (srcInfo.isDir() && (canonDestDir == srcCanon || canonDestDir.startsWith(srcCanon + QLatin1Char('/')))) {
+            continue;
+        }
+        if (srcInfo.absolutePath() == canonDestDir) {
+            continue;
+        }
+
+        if (isInsideVault && m_beforeModifyCheck && !m_beforeModifyCheck(srcCanon)) {
+            continue;
+        }
+
+        if (!isInsideVault) {
+            if (!srcInfo.isFile() || !UiUtils::isSupportedDocumentFile(srcInfo.fileName())) {
+                continue;
+            }
+            const QString destPath = UiUtils::uniqueFilePath(
+                QDir(canonDestDir).filePath(srcInfo.fileName()),
+                QStringLiteral("Imported"));
+            if (QFile::copy(srcCanon, destPath)) {
+                const QString canonDest = QFileInfo(destPath).canonicalFilePath();
+                emit noteCreated(canonDest);
+                selectFile(canonDest);
+            }
+            continue;
+        }
+
+        const QString desiredPath = QDir(canonDestDir).filePath(srcInfo.fileName());
+        if (QFileInfo::exists(desiredPath)) {
+            QMessageBox::warning(
+                this,
+                tr("Cannot Move Item"),
+                tr("\"%1\" already exists in \"%2\".").arg(srcInfo.fileName(), QDir(m_vaultPath).relativeFilePath(canonDestDir)));
+            continue;
+        }
+
+        if (!QFile::rename(srcCanon, desiredPath)) {
+            QMessageBox::warning(
+                this,
+                tr("Move Failed"),
+                tr("Could not move \"%1\".").arg(srcInfo.fileName()));
+            continue;
+        }
+
+        const QString newCanon = QFileInfo(desiredPath).canonicalFilePath();
+        emit fileRenamed(srcCanon, newCanon);
+        selectFile(newCanon);
+    }
 }
 
 void VaultSidebar::toggleFavoriteForFile(const QString& filePath)
@@ -1071,12 +1310,77 @@ void VaultSidebar::toggleFavoriteForFile(const QString& filePath)
     emit favoriteToggledOnDisk(canonical, nextFav);
 }
 
+void VaultSidebar::saveExpandedDirs() const
+{
+    if (m_vaultPath.isEmpty() || !m_treeView || !m_proxyModel) {
+        return;
+    }
+
+    QStringList expandedRelPaths;
+    const QDir vaultDir(m_vaultPath);
+
+    std::function<void(const QModelIndex&)> walk = [&](const QModelIndex& parentProxy) {
+        const int rows = m_proxyModel->rowCount(parentProxy);
+        for (int r = 0; r < rows; ++r) {
+            const QModelIndex idx = m_proxyModel->index(r, 0, parentProxy);
+            const QModelIndex srcIdx = mapToSource(idx);
+            if (!srcIdx.isValid() || !m_model->isDir(srcIdx)) {
+                continue;
+            }
+            if (m_treeView->isExpanded(idx)) {
+                const QString rel = vaultDir.relativeFilePath(m_model->filePath(srcIdx));
+                if (!rel.isEmpty() && rel != QStringLiteral(".") && !rel.startsWith(QStringLiteral(".."))) {
+                    expandedRelPaths.append(rel);
+                }
+                walk(idx);
+            }
+        }
+    };
+
+    walk(m_treeView->rootIndex());
+    QSettings().setValue(expandedSettingsKeyForVault(m_vaultPath), expandedRelPaths);
+}
+
+void VaultSidebar::restoreExpandedDirs()
+{
+    if (m_vaultPath.isEmpty() || !m_treeView || !m_model) {
+        return;
+    }
+
+    const QStringList saved = QSettings().value(expandedSettingsKeyForVault(m_vaultPath)).toStringList();
+    if (saved.isEmpty()) {
+        return;
+    }
+
+    m_restoringExpansion = true;
+    struct Guard {
+        bool& f;
+        ~Guard() { f = false; }
+    } guard{m_restoringExpansion};
+
+    const QDir vaultDir(m_vaultPath);
+    for (const QString& rel : saved) {
+        const QString abs = vaultDir.filePath(rel);
+        if (!QFileInfo::exists(abs)) {
+            continue;
+        }
+        const QModelIndex idx = mapFromSource(m_model->index(abs));
+        if (idx.isValid() && !m_treeView->isExpanded(idx)) {
+            m_treeView->expand(idx);
+        }
+    }
+}
+
 void VaultSidebar::applyNotionStyles()
 {
-    static bool inApply = false;
-    if (inApply) return;
-    inApply = true;
-    struct Guard { bool& f; ~Guard() { f = false; } } guard{inApply};
+    if (m_inApplyStyles) {
+        return;
+    }
+    m_inApplyStyles = true;
+    struct Guard {
+        bool& f;
+        ~Guard() { f = false; }
+    } guard{m_inApplyStyles};
 
     const NotionPalette np = NotionTheme::paletteFor(palette());
 

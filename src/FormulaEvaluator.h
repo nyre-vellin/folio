@@ -2,6 +2,7 @@
 
 #include <QString>
 #include <QStringView>
+#include <QVector>
 
 #include <functional>
 
@@ -12,6 +13,7 @@ public:
         QString displayText;
         double numericValue{0.0};
         bool isNumeric{false};
+        bool isBoolean{false};
         bool isError{false};
     };
 
@@ -24,6 +26,18 @@ public:
                                                        int originRow,
                                                        int originCol,
                                                        const CellLookup& lookup);
+
+    // Evaluates the entire sheet in one memoized pass for O(N) performance on chained formulas.
+    [[nodiscard]] static QVector<QVector<EvalResult>> evaluateSheet(int rows,
+                                                                    int cols,
+                                                                    const CellLookup& lookup);
+
+    // Shifts cell references inside a formula when a row or column is inserted (+1) or removed (-1).
+    [[nodiscard]] static QString shiftFormulaReferences(const QString& formulaText,
+                                                        int rowThreshold,
+                                                        int rowDelta,
+                                                        int colThreshold,
+                                                        int colDelta);
 
     [[nodiscard]] static QString columnIndexToLetters(int col);
     [[nodiscard]] static QString cellCoordinate(int row, int col);

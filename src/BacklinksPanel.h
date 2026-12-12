@@ -6,6 +6,7 @@
 #include <QString>
 #include <QVector>
 
+class QEvent;
 class QLabel;
 class QListWidget;
 class QListWidgetItem;
@@ -24,12 +25,18 @@ public:
 signals:
     void noteActivated(const QString& absFilePath);
 
+protected:
+    void changeEvent(QEvent* event) override;
+
 private slots:
     void onItemClicked(QListWidgetItem* item);
 
 private:
+    void applyNotionStyle();
+
     QLabel* m_headerLabel{nullptr};
     QStackedWidget* m_stack{nullptr};
     QLabel* m_emptyLabel{nullptr};
     QListWidget* m_listWidget{nullptr};
+    bool m_inChangeEvent{false};
 };

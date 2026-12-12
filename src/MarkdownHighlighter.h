@@ -1,5 +1,9 @@
 #pragma once
 
+#include "SlashCommandMenu.h"
+#include "VaultIndex.h"
+#include "WikilinkMenu.h"
+
 #include <QPalette>
 #include <QPlainTextEdit>
 #include <QPoint>
@@ -9,14 +13,13 @@
 #include <QTextCharFormat>
 
 #include <array>
-
-class SlashCommandMenu;
-struct SlashCommandItem;
+#include <functional>
 
 class QEvent;
 class QFocusEvent;
 class QFrame;
 class QKeyEvent;
+class QMimeData;
 class QMouseEvent;
 class QPaintEvent;
 class QResizeEvent;
@@ -49,7 +52,6 @@ private:
 
     QPalette m_palette;
 
-    // Semantic formats updated automatically when the system palette changes.
     QTextCharFormat m_syntaxFormat;
     std::array<QTextCharFormat, 6> m_headingFormats;
     QTextCharFormat m_boldFormat;
@@ -69,7 +71,6 @@ private:
     QTextCharFormat m_wikiTargetMutedFormat;
     QTextCharFormat m_hrFormat;
 
-    // Pre-compiled regular expressions for zero-allocation-per-block matching.
     const QRegularExpression m_fenceOpenRegex;
     const QRegularExpression m_fenceCloseBacktickRegex;
     const QRegularExpression m_fenceCloseTildeRegex;
@@ -95,21 +96,31 @@ class MarkdownEditor final : public QPlainTextEdit
 public:
     explicit MarkdownEditor(QWidget* parent = nullptr);
 
+    void setDocumentContext(const QString& vaultPath, const QString& noteDirPath);
+    void setWikilinkProvider(std::function<QVector<VaultIndex::PageSummary>(const QString& query)> provider);
+
     [[nodiscard]] MarkdownHighlighter* highlighter() const noexcept;
     [[nodiscard]] QString wikilinkAtPosition(const QPoint& viewportPos) const;
+    [[nodiscard]] QString markdownLinkAtPosition(const QPoint& viewportPos) const;
     void dismissSlashMenu();
+    void dismissWikilinkMenu();
     void dismissFormatBar();
     void wrapSelection(const QString& prefix, const QString& suffix);
     void toggleHeadingLevel(int level);
     void toggleTodoPrefix();
+    void moveCurrentBlock(int direction);
+    void duplicateCurrentBlock();
+    void deleteCurrentBlock();
 
     void paintBlockGutter(QPaintEvent* event);
-    void handleGutterClick(const QPoint& gutterPos);
+    void handleGutterClick(const QPoint& gutterPos, Qt::KeyboardModifiers modifiers);
+    void handleGutterContextMenu(const QPoint& gutterPos, const QPoint& globalPos);
     void handleGutterHover(const QPoint& gutterPos);
     void handleGutterLeave();
 
 signals:
     void wikilinkActivated(const QString& targetTitle);
+    void markdownLinkActivated(const QString& rawTarget);
 
 protected:
     void keyPressEvent(QKeyEvent* event) override;
@@ -121,9 +132,12 @@ protected:
     void resizeEvent(QResizeEvent* event) override;
     void focusOutEvent(QFocusEvent* event) override;
     void changeEvent(QEvent* event) override;
+    [[nodiscard]] bool canInsertFromMimeData(const QMimeData* source) const override;
+    void insertFromMimeData(const QMimeData* source) override;
 
 private slots:
     void onSlashCommandChosen(const SlashCommandItem& item);
+    void onWikilinkChosen(const QString& targetLinkText);
     void updateSelectionFormatBar();
 
 private:
@@ -134,7 +148,11 @@ private:
     void outdentSelection();
     void handleReturnKey();
     void updateSlashMenuAfterEdit();
+    void updateWikilinkMenuAfterEdit();
+    void showBlockActionsMenuForBlock(int blockNumber, const QPoint& globalPos);
+    void setBlockPrefix(int blockNumber, const QString& prefix);
     [[nodiscard]] bool tryToggleCheckboxAtPosition(const QPoint& viewportPos);
+    [[nodiscard]] bool saveImageToVaultAssets(const QImage& image, QString& outMarkdownLink);
     void setPointingCursor(bool enabled);
 
     static constexpr int kTabSpaces = 4;
@@ -142,11 +160,17 @@ private:
 
     MarkdownHighlighter* m_highlighter{nullptr};
     SlashCommandMenu* m_slashMenu{nullptr};
+    WikilinkMenu* m_wikilinkMenu{nullptr};
+    std::function<QVector<VaultIndex::PageSummary>(const QString&)> m_wikilinkProvider;
     QWidget* m_blockGutter{nullptr};
     QFrame* m_formatBar{nullptr};
     QTimer* m_formatBarTimer{nullptr};
+    QString m_vaultPath;
+    QString m_noteDirPath;
     int m_slashTriggerPos{-1};
+    int m_wikilinkTriggerPos{-1};
     int m_hoveredBlockNumber{-1};
     bool m_gutterPlusHovered{false};
     bool m_pointingCursorActive{false};
+    bool m_inChangeEvent{false};
 };

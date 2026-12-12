@@ -1,8 +1,10 @@
 #include "BacklinksPanel.h"
 
+#include "NotionTheme.h"
+
 #include <QAbstractItemView>
-#include <QApplication>
 #include <QColor>
+#include <QEvent>
 #include <QFont>
 #include <QFontMetrics>
 #include <QLabel>
@@ -49,23 +51,32 @@ public:
         QStyleOptionViewItem opt = option;
         initStyleOption(&opt, index);
 
-        painter->save();
-        opt.text.clear();
-        QApplication::style()->drawControl(QStyle::CE_ItemViewItem, &opt, painter, opt.widget);
-
+        const NotionPalette np = NotionTheme::paletteFor(opt.palette);
         const bool selected = opt.state.testFlag(QStyle::State_Selected);
-        const QRect rect = opt.rect.adjusted(10, 7, -10, -7);
+        const bool hovered = opt.state.testFlag(QStyle::State_MouseOver);
+
+        painter->save();
+        painter->setRenderHint(QPainter::Antialiasing, true);
+
+        const QRect pillRect = opt.rect.adjusted(4, 2, -4, -2);
+        if (selected) {
+            painter->setPen(Qt::NoPen);
+            painter->setBrush(np.activeBg);
+            painter->drawRoundedRect(pillRect, 5, 5);
+        } else if (hovered) {
+            painter->setPen(Qt::NoPen);
+            painter->setBrush(np.subtleBg);
+            painter->drawRoundedRect(pillRect, 5, 5);
+        }
+
+        const QRect rect = pillRect.adjusted(8, 5, -8, -5);
 
         QFont titleFont = opt.font;
         titleFont.setBold(true);
         const QFontMetrics titleMetrics(titleFont);
 
-        const QColor titleColor = selected
-            ? opt.palette.color(QPalette::HighlightedText)
-            : opt.palette.color(QPalette::Text);
-
         painter->setFont(titleFont);
-        painter->setPen(titleColor);
+        painter->setPen(np.textPrimary);
         const QRect titleRect(rect.left(), rect.top(), rect.width(), titleMetrics.height());
         painter->drawText(
             titleRect,
@@ -78,18 +89,8 @@ public:
             snippetFont.setPointSizeF(std::max(8.5, snippetFont.pointSizeF() - 1.0));
             const QFontMetrics snippetMetrics(snippetFont);
 
-            QColor snippetColor = selected
-                ? opt.palette.color(QPalette::HighlightedText)
-                : opt.palette.color(QPalette::PlaceholderText);
-            if (!snippetColor.isValid()) {
-                snippetColor = opt.palette.color(QPalette::Mid);
-            }
-            if (selected) {
-                snippetColor.setAlphaF(0.85);
-            }
-
             painter->setFont(snippetFont);
-            painter->setPen(snippetColor);
+            painter->setPen(np.textSecondary);
             const QRect snippetRect(rect.left(), titleRect.bottom() + 3, rect.width(), snippetMetrics.height());
             painter->drawText(
                 snippetRect,
@@ -112,6 +113,8 @@ BacklinksPanel::BacklinksPanel(QWidget* parent)
     setMinimumWidth(240);
 
     auto* container = new QWidget(this);
+    container->setObjectName(QStringLiteral("BacklinksContainer"));
+    container->setAttribute(Qt::WA_StyledBackground, true);
     auto* layout = new QVBoxLayout(container);
     layout->setContentsMargins(0, 0, 0, 0);
     layout->setSpacing(0);
@@ -141,6 +144,7 @@ BacklinksPanel::BacklinksPanel(QWidget* parent)
     // Page 1: Backlinks list
     m_listWidget = new QListWidget(m_stack);
     m_listWidget->setFrameShape(QFrame::NoFrame);
+    m_listWidget->setMouseTracking(true);
     m_listWidget->setSelectionMode(QAbstractItemView::SingleSelection);
     m_listWidget->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     m_listWidget->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
@@ -152,6 +156,7 @@ BacklinksPanel::BacklinksPanel(QWidget* parent)
     m_stack->setCurrentIndex(0);
 
     setWidget(container);
+    applyNotionStyle();
 }
 
 void BacklinksPanel::setBacklinks(const QString& noteTitle,
@@ -192,6 +197,41 @@ void BacklinksPanel::clearBacklinks()
     m_headerLabel->setText(tr("NO NOTE OPEN"));
     m_emptyLabel->setText(tr("Open a note to view incoming [[wikilinks]]."));
     m_stack->setCurrentIndex(0);
+}
+
+void BacklinksPanel::changeEvent(QEvent* event)
+{
+    if (m_inChangeEvent) {
+        return;
+    }
+    m_inChangeEvent = true;
+    struct Guard {
+        bool& f;
+        ~Guard() { f = false; }
+    } guard{m_inChangeEvent};
+
+    QDockWidget::changeEvent(event);
+    if (event->type() == QEvent::PaletteChange || event->type() == QEvent::ApplicationPaletteChange) {
+        applyNotionStyle();
+    }
+}
+
+void BacklinksPanel::applyNotionStyle()
+{
+    const NotionPalette np = NotionTheme::paletteFor(palette());
+    if (QWidget* w = widget()) {
+        w->setStyleSheet(QStringLiteral("#BacklinksContainer { background-color: %1; }").arg(np.sidebarBg.name()));
+    }
+    if (m_headerLabel) {
+        m_headerLabel->setStyleSheet(QStringLiteral("color: %1;").arg(np.textSecondary.name()));
+    }
+    if (m_emptyLabel) {
+        m_emptyLabel->setStyleSheet(QStringLiteral("color: %1;").arg(np.textTertiary.name()));
+    }
+    if (m_listWidget) {
+        m_listWidget->setStyleSheet(QStringLiteral("QListWidget { background: transparent; border: none; outline: none; }"));
+        m_listWidget->viewport()->update();
+    }
 }
 
 void BacklinksPanel::onItemClicked(QListWidgetItem* item)

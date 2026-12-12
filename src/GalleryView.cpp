@@ -1,8 +1,10 @@
 #include "GalleryView.h"
 
+#include "CardDetailDialog.h"
 #include "FormulaEvaluator.h"
 #include "NotionTheme.h"
 #include "SheetModel.h"
+#include "UiUtils.h"
 
 #include <QAction>
 #include <QCheckBox>
@@ -17,23 +19,45 @@
 #include <QLayoutItem>
 #include <QLineEdit>
 #include <QMenu>
+#include <QMouseEvent>
 #include <QPalette>
 #include <QPoint>
 #include <QPushButton>
 #include <QResizeEvent>
 #include <QScrollArea>
+#include <QScrollBar>
 #include <QSizePolicy>
 #include <QTimer>
 #include <QVBoxLayout>
 
 #include <algorithm>
+#include <functional>
 
 namespace {
 
-QString toCssHex(const QColor& c)
+class GalleryCardFrame final : public QFrame
 {
-    return c.name(QColor::HexRgb);
-}
+public:
+    explicit GalleryCardFrame(std::function<void()> onDoubleClick, QWidget* parent = nullptr)
+        : QFrame(parent)
+        , m_onDoubleClick(std::move(onDoubleClick))
+    {
+    }
+
+protected:
+    void mouseDoubleClickEvent(QMouseEvent* event) override
+    {
+        if (event->button() == Qt::LeftButton && m_onDoubleClick) {
+            m_onDoubleClick();
+            event->accept();
+            return;
+        }
+        QFrame::mouseDoubleClickEvent(event);
+    }
+
+private:
+    std::function<void()> m_onDoubleClick;
+};
 
 } // namespace
 
@@ -100,10 +124,14 @@ void GalleryView::setFilterText(const QString& text)
 
 void GalleryView::changeEvent(QEvent* event)
 {
-    static const void* inCall = nullptr;
-    if (inCall == this) return;
-    struct Guard { const void*& p; const void* prev; ~Guard() { p = prev; } } guard{inCall, inCall};
-    inCall = this;
+    if (m_inChangeEvent) {
+        return;
+    }
+    m_inChangeEvent = true;
+    struct Guard {
+        bool& f;
+        ~Guard() { f = false; }
+    } guard{m_inChangeEvent};
 
     QWidget::changeEvent(event);
     if (event->type() == QEvent::PaletteChange || event->type() == QEvent::ApplicationPaletteChange) {
@@ -186,6 +214,8 @@ bool GalleryView::rowMatchesFilter(int row) const
 
 void GalleryView::rebuildGrid()
 {
+    const int savedScroll = m_scrollArea->verticalScrollBar()->value();
+
     m_dirty = false;
     clearGridWidgets();
 
@@ -217,7 +247,7 @@ void GalleryView::rebuildGrid()
     }
 
     const NotionPalette np = NotionTheme::paletteFor(palette());
-    m_gridCanvas->setStyleSheet(QStringLiteral("background-color: %1;").arg(toCssHex(np.canvasBg)));
+    m_gridCanvas->setStyleSheet(QStringLiteral("background-color: %1;").arg(UiUtils::toCssHex(np.canvasBg)));
     const QColor cardBg = np.elevatedBg;
     const QColor border = np.border;
     const QColor mutedText = np.textSecondary;
@@ -237,20 +267,24 @@ void GalleryView::rebuildGrid()
             continue;
         }
 
-        auto* card = new QFrame(m_gridCanvas);
+        auto* card = new GalleryCardFrame([this, r]() { editCardDetails(r); }, m_gridCanvas);
         card->setObjectName(QStringLiteral("GalleryCard"));
         card->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
         card->setMinimumWidth(220);
+        card->setCursor(Qt::PointingHandCursor);
         card->setContextMenuPolicy(Qt::CustomContextMenu);
         card->setStyleSheet(
             QStringLiteral("QFrame#GalleryCard { background-color: %1; border: 1px solid %2; border-radius: 8px; }"
                            "QFrame#GalleryCard:hover { border: 1px solid %3; }")
-                .arg(toCssHex(cardBg), toCssHex(border), toCssHex(np.strongBorder)));
+                .arg(UiUtils::toCssHex(cardBg), UiUtils::toCssHex(border), UiUtils::toCssHex(np.strongBorder)));
 
         connect(card, &QWidget::customContextMenuRequested, this, [this, card, r](const QPoint& pos) {
             QMenu menu(card);
-            QAction* editAct = menu.addAction(tr("Edit Title…"));
+            QAction* detailsAct = menu.addAction(tr("Edit Item Details…"));
+            QAction* editAct = menu.addAction(tr("Rename Title…"));
+            menu.addSeparator();
             QAction* delAct = menu.addAction(tr("Delete Item"));
+            connect(detailsAct, &QAction::triggered, this, [this, r]() { editCardDetails(r); });
             connect(editAct, &QAction::triggered, this, [this, r]() { editCardTitle(r); });
             connect(delAct, &QAction::triggered, this, [this, r]() { deleteCardRow(r); });
             menu.exec(card->mapToGlobal(pos));
@@ -260,7 +294,6 @@ void GalleryView::rebuildGrid()
         cardLayout->setContentsMargins(0, 0, 0, 10);
         cardLayout->setSpacing(6);
 
-        // Soft Notion pastel top cover strip.
         const QString seedText = m_model->data(m_model->index(r, accentCol), Qt::DisplayRole).toString().trimmed();
         const NotionTagColors coverTone = NotionTheme::tagColors(seedText, np.isDark);
         auto* accentStrip = new QFrame(card);
@@ -268,14 +301,13 @@ void GalleryView::rebuildGrid()
         accentStrip->setStyleSheet(
             QStringLiteral("background-color: %1; border-top-left-radius: 7px; border-top-right-radius: 7px; "
                            "border-bottom: 1px solid %2;")
-                .arg(toCssHex(coverTone.bg), toCssHex(border)));
+                .arg(UiUtils::toCssHex(coverTone.bg), UiUtils::toCssHex(border)));
         cardLayout->addWidget(accentStrip);
 
         auto* bodyLayout = new QVBoxLayout();
         bodyLayout->setContentsMargins(12, 4, 12, 0);
         bodyLayout->setSpacing(6);
 
-        // Detect first checkbox cell on this row.
         int checkboxCol = -1;
         bool checkboxChecked = false;
         for (int c = 0; c < cols; ++c) {
@@ -310,14 +342,13 @@ void GalleryView::rebuildGrid()
         titleFont.setBold(true);
         if (checkboxCol >= 0 && checkboxChecked) {
             titleFont.setStrikeOut(true);
-            titleLabel->setStyleSheet(QStringLiteral("color: %1;").arg(toCssHex(mutedText)));
+            titleLabel->setStyleSheet(QStringLiteral("color: %1;").arg(UiUtils::toCssHex(mutedText)));
         }
         titleLabel->setFont(titleFont);
         titleLabel->setWordWrap(true);
         titleRow->addWidget(titleLabel, 1);
         bodyLayout->addLayout(titleRow);
 
-        // Render up to 5 non-empty property rows + clickable [[wikilink]] buttons.
         int shownProps = 0;
         for (int c = 1; c < cols && shownProps < 5; ++c) {
             if (c == checkboxCol) {
@@ -338,7 +369,7 @@ void GalleryView::rebuildGrid()
                     QStringLiteral(
                         "QPushButton { color: %1; text-align: left; padding: 1px 0px; "
                         "border: none; text-decoration: underline; font-size: 11px; }")
-                        .arg(toCssHex(linkColor)));
+                        .arg(UiUtils::toCssHex(linkColor)));
                 connect(linkBtn, &QPushButton::clicked, this, [this, wikiTarget]() {
                     emit wikilinkActivated(wikiTarget);
                 });
@@ -359,7 +390,7 @@ void GalleryView::rebuildGrid()
                     QStringLiteral(
                         "background-color: %1; color: %2; border-radius: 4px; "
                         "padding: 2px 7px; font-size: 11px; font-weight: 500;")
-                        .arg(toCssHex(pill.bg), toCssHex(pill.fg)));
+                        .arg(UiUtils::toCssHex(pill.bg), UiUtils::toCssHex(pill.fg)));
                 bodyLayout->addWidget(statusPill, 0, Qt::AlignLeft);
             } else {
                 auto* propBadge = new QLabel(QStringLiteral("%1: %2").arg(headers.at(c), displayVal), card);
@@ -368,7 +399,7 @@ void GalleryView::rebuildGrid()
                     QStringLiteral(
                         "background-color: %1; color: %2; border-radius: 4px; "
                         "padding: 2px 6px; font-size: 11px;")
-                        .arg(toCssHex(badgeBg), toCssHex(mutedText)));
+                        .arg(UiUtils::toCssHex(badgeBg), UiUtils::toCssHex(mutedText)));
                 bodyLayout->addWidget(propBadge);
             }
             ++shownProps;
@@ -381,7 +412,6 @@ void GalleryView::rebuildGrid()
         ++cardIndex;
     }
 
-    // Trailing "+ New Item" card button.
     auto* addCardBtn = new QPushButton(tr("+ New Item"), m_gridCanvas);
     addCardBtn->setMinimumHeight(88);
     addCardBtn->setCursor(Qt::PointingHandCursor);
@@ -390,13 +420,19 @@ void GalleryView::rebuildGrid()
             "QPushButton { background-color: transparent; color: %1; "
             "border: 1px dashed %2; border-radius: 8px; padding: 12px; font-weight: 600; }"
             "QPushButton:hover { background-color: %3; }")
-            .arg(toCssHex(mutedText), toCssHex(border), toCssHex(badgeBg)));
+            .arg(UiUtils::toCssHex(mutedText), UiUtils::toCssHex(border), UiUtils::toCssHex(badgeBg)));
     connect(addCardBtn, &QPushButton::clicked, this, &GalleryView::addNewCardItem);
     m_gridLayout->addWidget(addCardBtn, cardIndex / gridCols, cardIndex % gridCols);
 
     for (int c = 0; c < 5; ++c) {
         m_gridLayout->setColumnStretch(c, c < gridCols ? 1 : 0);
     }
+
+    QTimer::singleShot(0, this, [this, savedScroll]() {
+        if (m_scrollArea) {
+            m_scrollArea->verticalScrollBar()->setValue(savedScroll);
+        }
+    });
 }
 
 void GalleryView::addNewCardItem()
@@ -420,6 +456,15 @@ void GalleryView::addNewCardItem()
     QVector<QString> newRow(m_model->columnCount());
     newRow[0] = title.trimmed();
     m_model->appendRowWithValues(newRow, tr("Add Gallery Item"));
+}
+
+void GalleryView::editCardDetails(int sourceRow)
+{
+    if (!m_model || sourceRow < 1 || sourceRow >= m_model->rowCount()) {
+        return;
+    }
+    CardDetailDialog dlg(m_model, sourceRow, this);
+    dlg.exec();
 }
 
 void GalleryView::editCardTitle(int sourceRow)

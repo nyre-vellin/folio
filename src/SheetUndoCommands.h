@@ -90,7 +90,9 @@ private:
     SheetModel* m_model{nullptr};
     int m_row{0};
     QVector<QString> m_initialValues;
+    QVector<SheetCellChange> m_formulaShifts;
     bool m_createdInitialColumn{false};
+    bool m_capturedShifts{false};
 };
 
 class RemoveRowCommand final : public QUndoCommand
@@ -107,6 +109,7 @@ private:
     SheetModel* m_model{nullptr};
     int m_row{0};
     QVector<QString> m_savedRow;
+    QVector<SheetCellChange> m_formulaShifts;
     bool m_captured{false};
 };
 
@@ -125,7 +128,9 @@ private:
     SheetModel* m_model{nullptr};
     int m_col{0};
     QVector<QString> m_initialValues;
+    QVector<SheetCellChange> m_formulaShifts;
     bool m_createdInitialRow{false};
+    bool m_capturedShifts{false};
 };
 
 class RemoveColumnCommand final : public QUndoCommand
@@ -142,5 +147,6 @@ private:
     SheetModel* m_model{nullptr};
     int m_col{0};
     QVector<QString> m_savedColumn;
+    QVector<SheetCellChange> m_formulaShifts;
     bool m_captured{false};
 };

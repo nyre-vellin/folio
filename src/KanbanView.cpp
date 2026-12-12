@@ -1,8 +1,10 @@
 #include "KanbanView.h"
 
+#include "CardDetailDialog.h"
 #include "FormulaEvaluator.h"
 #include "NotionTheme.h"
 #include "SheetModel.h"
+#include "UiUtils.h"
 
 #include <QAction>
 #include <QApplication>
@@ -16,6 +18,7 @@
 #include <QFont>
 #include <QFrame>
 #include <QHBoxLayout>
+#include <QHash>
 #include <QInputDialog>
 #include <QLabel>
 #include <QLayoutItem>
@@ -27,6 +30,7 @@
 #include <QPoint>
 #include <QPushButton>
 #include <QScrollArea>
+#include <QScrollBar>
 #include <QSizePolicy>
 #include <QTimer>
 #include <QToolButton>
@@ -41,16 +45,12 @@ namespace {
 constexpr auto kKanbanRowMimeType = "application/x-folio-kanban-row";
 constexpr auto kUncategorizedLabel = "Uncategorized";
 
-QString toCssHex(const QColor& c)
-{
-    return c.name(QColor::HexRgb);
-}
-
 class KanbanCardWidget final : public QFrame
 {
 public:
     struct CardActionCallbacks {
         std::function<void(int, const QString&)> moveToGroup;
+        std::function<void(int)> editDetails;
         std::function<void(int)> editTitle;
         std::function<void(int)> deleteCard;
     };
@@ -78,6 +78,16 @@ public:
     }
 
 protected:
+    void mouseDoubleClickEvent(QMouseEvent* event) override
+    {
+        if (event->button() == Qt::LeftButton && m_callbacks.editDetails) {
+            m_callbacks.editDetails(m_sourceRow);
+            event->accept();
+            return;
+        }
+        QFrame::mouseDoubleClickEvent(event);
+    }
+
     void mousePressEvent(QMouseEvent* event) override
     {
         if (event->button() == Qt::LeftButton) {
@@ -119,6 +129,15 @@ protected:
 
     void changeEvent(QEvent* event) override
     {
+        if (m_inChangeEvent) {
+            return;
+        }
+        m_inChangeEvent = true;
+        struct Guard {
+            bool& f;
+            ~Guard() { f = false; }
+        } guard{m_inChangeEvent};
+
         QFrame::changeEvent(event);
         if (event->type() == QEvent::PaletteChange || event->type() == QEvent::ApplicationPaletteChange) {
             applyCardPalette();
@@ -132,7 +151,9 @@ private:
         setStyleSheet(QStringLiteral(
                           "QFrame#KanbanCard { background-color: %1; border: 1px solid %2; border-radius: 7px; }"
                           "QFrame#KanbanCard:hover { border: 1px solid %3; }")
-                          .arg(toCssHex(np.elevatedBg), toCssHex(np.border), toCssHex(np.strongBorder)));
+                          .arg(UiUtils::toCssHex(np.elevatedBg),
+                               UiUtils::toCssHex(np.border),
+                               UiUtils::toCssHex(np.strongBorder)));
     }
 
     void showContextMenu(const QPoint& pos)
@@ -152,13 +173,21 @@ private:
             menu.addSeparator();
         }
 
-        QAction* editAct = menu.addAction(tr("Edit Card Title..."));
+        QAction* detailsAct = menu.addAction(tr("Edit Card Details…"));
+        connect(detailsAct, &QAction::triggered, this, [this]() {
+            if (m_callbacks.editDetails) {
+                m_callbacks.editDetails(m_sourceRow);
+            }
+        });
+
+        QAction* editAct = menu.addAction(tr("Rename Card Title…"));
         connect(editAct, &QAction::triggered, this, [this]() {
             if (m_callbacks.editTitle) {
                 m_callbacks.editTitle(m_sourceRow);
             }
         });
 
+        menu.addSeparator();
         QAction* deleteAct = menu.addAction(tr("Delete Card Row"));
         connect(deleteAct, &QAction::triggered, this, [this]() {
             if (m_callbacks.deleteCard) {
@@ -175,6 +204,7 @@ private:
     CardActionCallbacks m_callbacks;
     QPoint m_dragStartPos;
     bool m_dragging{false};
+    bool m_inChangeEvent{false};
 };
 
 class KanbanColumnWidget final : public QFrame
@@ -193,6 +223,10 @@ public:
         setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Expanding);
         applyColumnStyle(false);
     }
+
+    void setCardScrollArea(QScrollArea* scrollArea) noexcept { m_cardScroll = scrollArea; }
+    [[nodiscard]] QScrollArea* cardScrollArea() const noexcept { return m_cardScroll; }
+    [[nodiscard]] QString groupName() const noexcept { return m_groupName; }
 
 protected:
     void dragEnterEvent(QDragEnterEvent* event) override
@@ -231,6 +265,15 @@ protected:
 
     void changeEvent(QEvent* event) override
     {
+        if (m_inChangeEvent) {
+            return;
+        }
+        m_inChangeEvent = true;
+        struct Guard {
+            bool& f;
+            ~Guard() { f = false; }
+        } guard{m_inChangeEvent};
+
         QFrame::changeEvent(event);
         if (event->type() == QEvent::PaletteChange || event->type() == QEvent::ApplicationPaletteChange) {
             applyColumnStyle(false);
@@ -245,13 +288,15 @@ private:
 
         setStyleSheet(QStringLiteral(
                           "QFrame#KanbanColumn { background-color: %1; border: %2px solid %3; border-radius: 8px; }")
-                          .arg(toCssHex(np.sidebarBg),
+                          .arg(UiUtils::toCssHex(np.sidebarBg),
                                dragHighlight ? QStringLiteral("2") : QStringLiteral("1"),
-                               toCssHex(border)));
+                               UiUtils::toCssHex(border)));
     }
 
     QString m_groupName;
     std::function<void(int, const QString&)> m_onCardDropped;
+    QScrollArea* m_cardScroll{nullptr};
+    bool m_inChangeEvent{false};
 };
 
 } // namespace
@@ -382,10 +427,14 @@ QStringList KanbanView::headerColumnNames() const
 
 void KanbanView::changeEvent(QEvent* event)
 {
-    static const void* inCall = nullptr;
-    if (inCall == this) return;
-    struct Guard { const void*& p; const void* prev; ~Guard() { p = prev; } } guard{inCall, inCall};
-    inCall = this;
+    if (m_inChangeEvent) {
+        return;
+    }
+    m_inChangeEvent = true;
+    struct Guard {
+        bool& f;
+        ~Guard() { f = false; }
+    } guard{m_inChangeEvent};
 
     QWidget::changeEvent(event);
     if (event->type() == QEvent::PaletteChange || event->type() == QEvent::ApplicationPaletteChange) {
@@ -399,7 +448,6 @@ void KanbanView::changeEvent(QEvent* event)
 void KanbanView::onModelChanged()
 {
     m_dirty = true;
-    // Zero idle overhead while Table view is active.
     if (m_boardActive) {
         scheduleRebuild();
     }
@@ -466,6 +514,16 @@ bool KanbanView::rowMatchesFilter(int row) const
 
 void KanbanView::rebuildBoard()
 {
+    const int savedHorizScroll = m_scrollArea->horizontalScrollBar()->value();
+    QHash<QString, int> savedColumnScrolls;
+    for (int i = 0; i < m_columnsLayout->count(); ++i) {
+        if (auto* col = dynamic_cast<KanbanColumnWidget*>(m_columnsLayout->itemAt(i)->widget())) {
+            if (col->cardScrollArea()) {
+                savedColumnScrolls.insert(col->groupName(), col->cardScrollArea()->verticalScrollBar()->value());
+            }
+        }
+    }
+
     m_dirty = false;
     clearBoardWidgets();
 
@@ -485,7 +543,6 @@ void KanbanView::rebuildBoard()
 
     const QStringList headers = headerColumnNames();
 
-    // Discover ordered groups from all data rows (row >= 1) so columns stay stable even when filtered.
     QStringList orderedGroups;
     QVector<QVector<int>> groupRows;
 
@@ -501,7 +558,6 @@ void KanbanView::rebuildBoard()
     };
 
     for (int r = 1; r < rows; ++r) {
-        // Skip completely empty rows so blank trailing lines don't clutter the board.
         bool rowHasAnyContent = false;
         for (int c = 0; c < cols; ++c) {
             if (!m_model->rawValue(r, c).trimmed().isEmpty()) {
@@ -528,7 +584,7 @@ void KanbanView::rebuildBoard()
     }
 
     const NotionPalette np = NotionTheme::paletteFor(palette());
-    m_boardCanvas->setStyleSheet(QStringLiteral("background-color: %1;").arg(toCssHex(np.canvasBg)));
+    m_boardCanvas->setStyleSheet(QStringLiteral("background-color: %1;").arg(UiUtils::toCssHex(np.canvasBg)));
     const QColor mutedText = np.textSecondary;
     const QColor badgeBg = np.subtleBg;
     const QColor linkColor = np.accent;
@@ -536,6 +592,8 @@ void KanbanView::rebuildBoard()
     auto dropHandler = [this](int sourceRow, const QString& targetGroup) {
         moveCardToGroup(sourceRow, targetGroup);
     };
+
+    QVector<QPair<QScrollArea*, int>> scrollRestores;
 
     for (qsizetype g = 0; g < orderedGroups.size(); ++g) {
         const QString& groupName = orderedGroups.at(g);
@@ -546,7 +604,6 @@ void KanbanView::rebuildBoard()
         colLayout->setContentsMargins(9, 9, 9, 9);
         colLayout->setSpacing(8);
 
-        // Authentic Notion pastel status pill header + subtle count.
         auto* headerRow = new QHBoxLayout();
         headerRow->setContentsMargins(2, 0, 2, 2);
         headerRow->setSpacing(7);
@@ -556,23 +613,23 @@ void KanbanView::rebuildBoard()
         colTitle->setStyleSheet(
             QStringLiteral("background-color: %1; color: %2; border-radius: 4px; "
                            "padding: 2px 8px; font-size: 12px; font-weight: 600;")
-                .arg(toCssHex(pill.bg), toCssHex(pill.fg)));
+                .arg(UiUtils::toCssHex(pill.bg), UiUtils::toCssHex(pill.fg)));
         headerRow->addWidget(colTitle, 0);
 
         auto* countLabel = new QLabel(QString::number(cardRowIndices.size()), colFrame);
         countLabel->setStyleSheet(
             QStringLiteral("color: %1; font-size: 12px; font-weight: 500;")
-                .arg(toCssHex(np.textTertiary)));
+                .arg(UiUtils::toCssHex(np.textTertiary)));
         headerRow->addWidget(countLabel, 0);
         headerRow->addStretch(1);
         colLayout->addLayout(headerRow);
 
-        // Vertically scrollable list of cards inside this column.
         auto* cardScroll = new QScrollArea(colFrame);
         cardScroll->setFrameShape(QFrame::NoFrame);
         cardScroll->setWidgetResizable(true);
         cardScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
         cardScroll->setStyleSheet(QStringLiteral("QScrollArea { background: transparent; }"));
+        colFrame->setCardScrollArea(cardScroll);
 
         auto* cardsContainer = new QWidget(cardScroll);
         cardsContainer->setStyleSheet(QStringLiteral("background: transparent;"));
@@ -583,6 +640,7 @@ void KanbanView::rebuildBoard()
         for (const int rowIdx : cardRowIndices) {
             KanbanCardWidget::CardActionCallbacks callbacks;
             callbacks.moveToGroup = [this](int r, const QString& target) { moveCardToGroup(r, target); };
+            callbacks.editDetails = [this](int r) { editCardDetails(r); };
             callbacks.editTitle = [this](int r) { editCardTitle(r); };
             callbacks.deleteCard = [this](int r) { deleteCardRow(r); };
 
@@ -591,7 +649,6 @@ void KanbanView::rebuildBoard()
             cardLayout->setContentsMargins(10, 8, 10, 8);
             cardLayout->setSpacing(6);
 
-            // Detect first checkbox cell on this row (if any).
             int checkboxCol = -1;
             bool checkboxChecked = false;
             for (int c = 0; c < cols; ++c) {
@@ -601,7 +658,6 @@ void KanbanView::rebuildBoard()
                 }
             }
 
-            // Card top row: optional checkbox + Title (col 0) + subtle left/right move buttons.
             auto* topRow = new QHBoxLayout();
             topRow->setContentsMargins(0, 0, 0, 0);
             topRow->setSpacing(6);
@@ -627,13 +683,12 @@ void KanbanView::rebuildBoard()
             cardTitleFont.setBold(true);
             if (checkboxCol >= 0 && checkboxChecked) {
                 cardTitleFont.setStrikeOut(true);
-                cardTitle->setStyleSheet(QStringLiteral("color: %1;").arg(toCssHex(mutedText)));
+                cardTitle->setStyleSheet(QStringLiteral("color: %1;").arg(UiUtils::toCssHex(mutedText)));
             }
             cardTitle->setFont(cardTitleFont);
             cardTitle->setWordWrap(true);
             topRow->addWidget(cardTitle, 1);
 
-            // Subtle Left / Right move buttons for keyboard/accessibility without drag-and-drop.
             if (orderedGroups.size() > 1) {
                 if (g > 0) {
                     const QString prevGroup = orderedGroups.at(g - 1);
@@ -663,7 +718,6 @@ void KanbanView::rebuildBoard()
 
             cardLayout->addLayout(topRow);
 
-            // Render badges for other non-empty columns and clickable [[Note]] wikilinks.
             for (int c = 0; c < cols; ++c) {
                 if (c == 0 || c == m_groupColumn || c == checkboxCol) {
                     continue;
@@ -685,7 +739,7 @@ void KanbanView::rebuildBoard()
                         QStringLiteral(
                             "QPushButton { color: %1; text-align: left; padding: 1px 0px; "
                             "border: none; text-decoration: underline; font-size: 11px; }")
-                            .arg(toCssHex(linkColor)));
+                            .arg(UiUtils::toCssHex(linkColor)));
                     connect(linkBtn, &QPushButton::clicked, this, [this, wikiTarget]() {
                         emit wikilinkActivated(wikiTarget);
                     });
@@ -706,7 +760,7 @@ void KanbanView::rebuildBoard()
                     QStringLiteral(
                         "background-color: %1; color: %2; border-radius: 4px; "
                         "padding: 2px 6px; font-size: 11px;")
-                        .arg(toCssHex(badgeBg), toCssHex(mutedText)));
+                        .arg(UiUtils::toCssHex(badgeBg), UiUtils::toCssHex(mutedText)));
                 cardLayout->addWidget(badge);
             }
 
@@ -717,7 +771,10 @@ void KanbanView::rebuildBoard()
         cardScroll->setWidget(cardsContainer);
         colLayout->addWidget(cardScroll, 1);
 
-        // "+ New" Notion-style subtle footer button at bottom of column.
+        if (const auto it = savedColumnScrolls.constFind(groupName); it != savedColumnScrolls.constEnd()) {
+            scrollRestores.append(qMakePair(cardScroll, it.value()));
+        }
+
         auto* addCardBtn = new QPushButton(tr("+ New"), colFrame);
         addCardBtn->setFlat(true);
         addCardBtn->setCursor(Qt::PointingHandCursor);
@@ -725,9 +782,9 @@ void KanbanView::rebuildBoard()
             "QPushButton { background: transparent; color: %1; border: none; border-radius: 5px; "
             "padding: 5px 8px; text-align: left; font-size: 12.5px; }"
             "QPushButton:hover { background-color: %2; color: %3; }")
-                                      .arg(toCssHex(np.textSecondary),
-                                           toCssHex(np.subtleBg),
-                                           toCssHex(np.textPrimary)));
+                                      .arg(UiUtils::toCssHex(np.textSecondary),
+                                           UiUtils::toCssHex(np.subtleBg),
+                                           UiUtils::toCssHex(np.textPrimary)));
         connect(addCardBtn, &QPushButton::clicked, this, [this, groupName]() {
             addCardInGroup(groupName);
         });
@@ -736,7 +793,45 @@ void KanbanView::rebuildBoard()
         m_columnsLayout->addWidget(colFrame);
     }
 
+    // "+ Add Group" column button
+    auto* addColBtn = new QPushButton(tr("+ Add Column"), m_boardCanvas);
+    addColBtn->setFlat(true);
+    addColBtn->setCursor(Qt::PointingHandCursor);
+    addColBtn->setFixedWidth(160);
+    addColBtn->setStyleSheet(QStringLiteral(
+        "QPushButton { background: transparent; color: %1; border: 1px dashed %2; "
+        "border-radius: 8px; padding: 10px 12px; font-size: 12.5px; }"
+        "QPushButton:hover { background-color: %3; color: %4; }")
+                                 .arg(UiUtils::toCssHex(np.textSecondary),
+                                      UiUtils::toCssHex(np.border),
+                                      UiUtils::toCssHex(np.subtleBg),
+                                      UiUtils::toCssHex(np.textPrimary)));
+    connect(addColBtn, &QPushButton::clicked, this, [this]() {
+        bool ok = false;
+        const QString colGroup = QInputDialog::getText(
+            this,
+            tr("New Kanban Column"),
+            tr("New status / group name (creates a card in that column):"),
+            QLineEdit::Normal,
+            QString{},
+            &ok);
+        if (ok && !colGroup.trimmed().isEmpty()) {
+            addCardInGroup(colGroup.trimmed());
+        }
+    });
+    m_columnsLayout->addWidget(addColBtn, 0, Qt::AlignTop);
     m_columnsLayout->addStretch(1);
+
+    QTimer::singleShot(0, this, [this, savedHorizScroll, scrollRestores]() {
+        if (m_scrollArea) {
+            m_scrollArea->horizontalScrollBar()->setValue(savedHorizScroll);
+        }
+        for (const auto& pair : scrollRestores) {
+            if (pair.first) {
+                pair.first->verticalScrollBar()->setValue(pair.second);
+            }
+        }
+    });
 }
 
 void KanbanView::moveCardToGroup(int sourceRow, const QString& targetGroupName)
@@ -780,6 +875,15 @@ void KanbanView::addCardInGroup(const QString& targetGroupName)
     }
 
     m_model->appendRowWithValues(newRow, tr("Add Kanban Card"));
+}
+
+void KanbanView::editCardDetails(int sourceRow)
+{
+    if (!m_model || sourceRow < 1 || sourceRow >= m_model->rowCount()) {
+        return;
+    }
+    CardDetailDialog dlg(m_model, sourceRow, this);
+    dlg.exec();
 }
 
 void KanbanView::editCardTitle(int sourceRow)

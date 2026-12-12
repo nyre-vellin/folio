@@ -1,6 +1,7 @@
 #pragma once
 
 #include "MarkdownRenderer.h"
+#include "NotionTheme.h"
 
 #include <QMainWindow>
 #include <QString>
@@ -15,8 +16,10 @@ class VaultIndex;
 class VaultSidebar;
 
 class QAction;
+class QActionGroup;
 class QCloseEvent;
 class QEvent;
+class QFileSystemWatcher;
 class QFrame;
 class QHBoxLayout;
 class QLabel;
@@ -51,7 +54,7 @@ private slots:
     void onFileSelected(const QString& filePath);
     void onNoteCreatedInSidebar(const QString& filePath);
     void onFileRenamedInSidebar(const QString& oldPath, const QString& newPath);
-    void onFileMovedToTrashInSidebar(const QString& oldPath);
+    void onFileMovedToTrashInSidebar(const QString& oldPath, bool wasDirectory);
     void onFavoriteToggledOnDisk(const QString& filePath, bool isFavorite);
     void onEditorTextChanged();
     void onPageMetadataChanged();
@@ -68,10 +71,17 @@ private slots:
     void onSidebarToggled(bool visible);
     void onFullWidthToggled(bool fullWidth);
     void onShowMenuBarToggled(bool visible);
+    void onThemeModeSelected(NotionTheme::ThemeMode mode);
+    void onAutoSaveToggled(bool enabled);
+    void scheduleAutoSave();
+    void onAutoSaveTimeout();
+    void onWatchedMarkdownFileChanged(const QString& path);
+    void handleExternalMarkdownChange();
     void onFavoriteButtonClicked();
     void duplicateCurrentPage();
     void moveCurrentPageToTrash();
     void exportCurrentPageToHtml();
+    void exportCurrentPageToPdf();
     void openTrashDialog();
     void renderPreviewNow();
     void updateMarkdownStatsNow();
@@ -125,6 +135,8 @@ private:
 
     static constexpr int kPreviewDebounceMs = 180;
     static constexpr int kWordCountDebounceMs = 120;
+    static constexpr int kAutoSaveDebounceMs = 1800;
+    static constexpr int kExternalMdDebounceMs = 300;
     static constexpr int kMinZoomDelta = -4;
     static constexpr int kMaxZoomDelta = 14;
     static constexpr int kMaxNavHistory = 100;
@@ -159,11 +171,19 @@ private:
     QSplitter* m_editorPreviewSplitter{nullptr};
     QTimer* m_previewDebounceTimer{nullptr};
     QTimer* m_wordCountTimer{nullptr};
+    QTimer* m_autoSaveTimer{nullptr};
+    QFileSystemWatcher* m_mdFileWatcher{nullptr};
+    QTimer* m_mdExternalChangeTimer{nullptr};
 
     QAction* m_openVaultAction{nullptr};
     QAction* m_toggleSidebarAction{nullptr};
     QAction* m_fullWidthAction{nullptr};
     QAction* m_showMenuBarAction{nullptr};
+    QAction* m_autoSaveAction{nullptr};
+    QActionGroup* m_themeActionGroup{nullptr};
+    QAction* m_themeSystemAction{nullptr};
+    QAction* m_themeLightAction{nullptr};
+    QAction* m_themeDarkAction{nullptr};
     QAction* m_navBackAction{nullptr};
     QAction* m_navForwardAction{nullptr};
     QAction* m_newNoteAction{nullptr};
@@ -174,6 +194,7 @@ private:
     QAction* m_duplicatePageAction{nullptr};
     QAction* m_moveToTrashAction{nullptr};
     QAction* m_exportHtmlAction{nullptr};
+    QAction* m_exportPdfAction{nullptr};
     QAction* m_openTrashAction{nullptr};
     QAction* m_undoAction{nullptr};
     QAction* m_redoAction{nullptr};
@@ -210,8 +231,13 @@ private:
     bool m_metadataDirty{false};
     bool m_fullWidthPage{false};
     bool m_showMenuBar{false};
+    bool m_autoSaveEnabled{false};
+    bool m_promptingMdReload{false};
+    bool m_inChangeEvent{false};
     bool m_hasAppliedAppTheme{false};
     bool m_lastAppliedDark{false};
+    qint64 m_currentMdMtimeMs{0};
+    NotionTheme::ThemeMode m_lastAppliedThemeMode{NotionTheme::ThemeMode::System};
     bool m_previewOpenedOnce{false};
     bool m_editorCanUndo{false};
     bool m_editorCanRedo{false};

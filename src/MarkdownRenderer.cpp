@@ -48,6 +48,127 @@ QString escapeMarkdownLinkLabel(const QString& label)
     return out;
 }
 
+QString sanitizeUnsafeHtml(QString html)
+{
+    static const QRegularExpression scriptBlockRe(
+        QStringLiteral(R"(<script\b[^>]*>[\s\S]*?</script>)"),
+        QRegularExpression::CaseInsensitiveOption);
+    static const QRegularExpression dangerousTagRe(
+        QStringLiteral(R"(</?(?:iframe|object|embed|applet|form|input|button|meta|base|link)\b[^>]*>)"),
+        QRegularExpression::CaseInsensitiveOption);
+    static const QRegularExpression eventAttrRe(
+        QStringLiteral(R"(\s+on[a-zA-Z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))"),
+        QRegularExpression::CaseInsensitiveOption);
+    static const QRegularExpression jsHrefRe(
+        QStringLiteral(R"((href|src)\s*=\s*(["'])\s*javascript:[^"']*\2)"),
+        QRegularExpression::CaseInsensitiveOption);
+
+    html.remove(scriptBlockRe);
+    html.remove(dangerousTagRe);
+    html.remove(eventAttrRe);
+    html.replace(jsHrefRe, QStringLiteral(R"(\1=\2#\2)"));
+    return html;
+}
+
+struct CalloutStyle {
+    const char* tag;
+    const char* title;
+    const char* accentLight;
+    const char* accentDark;
+};
+
+QString transformCalloutsAndToggles(QString html, const NotionPalette& np, bool forExternalExport)
+{
+    static constexpr CalloutStyle kCallouts[] = {
+        {"NOTE", "&#128161; Note", "#2383E2", "#2EAADC"},
+        {"INFO", "&#8505; Info", "#2383E2", "#2EAADC"},
+        {"TIP", "&#9989; Tip", "#2B8A5B", "#3FB97C"},
+        {"IMPORTANT", "&#10071; Important", "#8B5CF6", "#A78BFA"},
+        {"WARNING", "&#9888; Warning", "#D97706", "#F59E0B"},
+        {"CAUTION", "&#128721; Caution", "#E03E3E", "#F87171"},
+    };
+
+    const QString boxBg = np.isDark ? QStringLiteral("#252525") : QStringLiteral("#F7F6F3");
+
+    static const QRegularExpression blockquoteRe(
+        QStringLiteral(R"(<blockquote>\s*<p>\s*\[!(NOTE|INFO|TIP|IMPORTANT|WARNING|CAUTION)\]\s*(?:<br\s*/?>)?\s*([\s\S]*?)</blockquote>)"),
+        QRegularExpression::CaseInsensitiveOption);
+
+    QString out;
+    out.reserve(html.size() + 256);
+    qsizetype lastPos = 0;
+
+    auto it = blockquoteRe.globalMatch(html);
+    while (it.hasNext()) {
+        const QRegularExpressionMatch m = it.next();
+        out.append(QStringView(html).sliced(lastPos, m.capturedStart(0) - lastPos));
+
+        const QString kind = m.captured(1).toUpper();
+        QString bodyInner = m.captured(2);
+        if (!bodyInner.trimmed().startsWith(QStringLiteral("<p>"))) {
+            bodyInner.prepend(QStringLiteral("<p>"));
+        }
+
+        const CalloutStyle* matched = &kCallouts[0];
+        for (const CalloutStyle& cs : kCallouts) {
+            if (kind == QLatin1String(cs.tag)) {
+                matched = &cs;
+                break;
+            }
+        }
+
+        const QString accentHex = np.isDark
+            ? QLatin1String(matched->accentDark)
+            : QLatin1String(matched->accentLight);
+
+        if (forExternalExport) {
+            out.append(QStringLiteral(
+                "<blockquote class=\"callout callout-%5\" style=\"border-left: 4px solid %1; background-color: %2; "
+                "border-radius: 6px; padding: 12px 16px; margin: 12px 0;\">"
+                "<p style=\"margin-bottom: 6px;\"><strong>%3</strong></p>%4</blockquote>")
+                           .arg(accentHex, boxBg, QLatin1String(matched->title), bodyInner, kind.toLower()));
+        } else {
+            out.append(QStringLiteral(
+                "<table width=\"100%\" cellspacing=\"0\" cellpadding=\"8\" "
+                "style=\"background-color: %1; margin: 10px 0;\">"
+                "<tr><td width=\"4\" bgcolor=\"%2\"></td>"
+                "<td style=\"padding: 8px 12px;\"><strong>%3</strong><br>%4</td></tr></table>")
+                           .arg(boxBg, accentHex, QLatin1String(matched->title), bodyInner));
+        }
+
+        lastPos = m.capturedEnd(0);
+    }
+    out.append(QStringView(html).sliced(lastPos));
+
+    if (!forExternalExport) {
+        // Style <details><summary> cleanly in QTextBrowser, which lacks native <details> borders.
+        static const QRegularExpression detailsRe(
+            QStringLiteral(R"(<details\b[^>]*>\s*<summary>([\s\S]*?)</summary>([\s\S]*?)</details>)"),
+            QRegularExpression::CaseInsensitiveOption);
+
+        QString detailsOut;
+        detailsOut.reserve(out.size() + 128);
+        qsizetype dLast = 0;
+        auto dit = detailsRe.globalMatch(out);
+        while (dit.hasNext()) {
+            const QRegularExpressionMatch dm = dit.next();
+            detailsOut.append(QStringView(out).sliced(dLast, dm.capturedStart(0) - dLast));
+            const QString summary = dm.captured(1).trimmed();
+            const QString content = dm.captured(2).trimmed();
+            detailsOut.append(QStringLiteral(
+                "<table width=\"100%\" cellspacing=\"0\" cellpadding=\"8\" "
+                "style=\"background-color: %1; margin: 8px 0;\">"
+                "<tr><td style=\"padding: 8px 12px;\"><strong>&#9662; %2</strong><br>%3</td></tr></table>")
+                                  .arg(boxBg, summary, content));
+            dLast = dm.capturedEnd(0);
+        }
+        detailsOut.append(QStringView(out).sliced(dLast));
+        out = std::move(detailsOut);
+    }
+
+    return out;
+}
+
 } // namespace
 
 QString MarkdownRenderer::preprocessWikilinks(const QString& markdown)
@@ -86,11 +207,14 @@ QString MarkdownRenderer::preprocessWikilinks(const QString& markdown)
         }
 
         if (const QRegularExpressionMatch openMatch = fenceOpenRegex.match(line); openMatch.hasMatch()) {
-            fenceState = openMatch.captured(1).startsWith(QLatin1Char('`'))
-                ? FenceState::Backtick
-                : FenceState::Tilde;
-            outputLines.append(rawLine);
-            continue;
+            const QString marker = openMatch.captured(1);
+            const QString rest = line.mid(openMatch.capturedEnd(1));
+            const bool isBacktick = marker.startsWith(QLatin1Char('`'));
+            if (!(isBacktick && rest.contains(marker))) {
+                fenceState = isBacktick ? FenceState::Backtick : FenceState::Tilde;
+                outputLines.append(rawLine);
+                continue;
+            }
         }
 
         if (!line.contains(QStringLiteral("[["))) {
@@ -104,7 +228,6 @@ QString MarkdownRenderer::preprocessWikilinks(const QString& markdown)
         const qsizetype len = line.size();
         qsizetype i = 0;
         while (i < len) {
-            // Preserve inline code spans verbatim.
             if (line.at(i) == QLatin1Char('`')) {
                 qsizetype tickCount = 0;
                 while (i + tickCount < len && line.at(i + tickCount) == QLatin1Char('`')) {
@@ -165,7 +288,9 @@ QString MarkdownRenderer::preprocessWikilinks(const QString& markdown)
     return outputLines.join(QLatin1Char('\n'));
 }
 
-QString MarkdownRenderer::renderBodyFragment(const QString& markdown) const
+QString MarkdownRenderer::renderBodyFragment(const QString& markdown,
+                                             const QPalette& palette,
+                                             bool forExternalExport) const
 {
     if (markdown.isEmpty()) {
         return {};
@@ -191,8 +316,6 @@ QString MarkdownRenderer::renderBodyFragment(const QString& markdown) const
         return QStringLiteral("<p><em>Unable to render Markdown preview.</em></p>");
     }
 
-    // QTextBrowser does not render HTML <input type="checkbox"> controls.
-    // Convert md4c GFM task list checkboxes into crisp Unicode checkbox spans.
     replaceAllInPlace(
         html,
         R"(<input type="checkbox" class="task-list-item-checkbox" disabled checked>)",
@@ -210,30 +333,22 @@ QString MarkdownRenderer::renderBodyFragment(const QString& markdown) const
         R"(<input type="checkbox" class="task-list-item-checkbox" disabled />)",
         R"(<span class="task-unchecked">&#9744;</span>&nbsp;)");
 
-    // Style Notion-style callout blockquotes (> [!NOTE], > [!TIP], > [!WARNING], > [!INFO]).
-    replaceAllInPlace(
-        html,
-        "<blockquote>\n<p>[!NOTE]",
-        R"(<blockquote class="callout callout-note"><p><strong class="callout-label">&#128161; Note</strong><br>)");
-    replaceAllInPlace(
-        html,
-        "<blockquote>\n<p>[!TIP]",
-        R"(<blockquote class="callout callout-tip"><p><strong class="callout-label">&#9989; Tip</strong><br>)");
-    replaceAllInPlace(
-        html,
-        "<blockquote>\n<p>[!WARNING]",
-        R"(<blockquote class="callout callout-warning"><p><strong class="callout-label">&#9888; Warning</strong><br>)");
-    replaceAllInPlace(
-        html,
-        "<blockquote>\n<p>[!INFO]",
-        R"(<blockquote class="callout callout-note"><p><strong class="callout-label">&#8505; Info</strong><br>)");
+    const NotionPalette np = forExternalExport
+        ? NotionTheme::lightPalette()
+        : NotionTheme::paletteFor(palette);
 
-    return QString::fromUtf8(html.data(), static_cast<qsizetype>(html.size()));
+    QString out = QString::fromUtf8(html.data(), static_cast<qsizetype>(html.size()));
+    out = sanitizeUnsafeHtml(std::move(out));
+    out = transformCalloutsAndToggles(std::move(out), np, forExternalExport);
+    return out;
 }
 
-QString MarkdownRenderer::buildStyleSheet(const QPalette& palette)
+QString MarkdownRenderer::buildStyleSheet(const QPalette& palette, bool forExternalExport)
 {
-    const NotionPalette np = NotionTheme::paletteFor(palette);
+    const NotionPalette np = forExternalExport
+        ? NotionTheme::lightPalette()
+        : NotionTheme::paletteFor(palette);
+
     const QColor inlineCodeInk = np.isDark ? QColor(QStringLiteral("#FF7B72")) : QColor(QStringLiteral("#EB5757"));
     const QColor codeBlockBg = np.isDark ? QColor(QStringLiteral("#232323")) : QColor(QStringLiteral("#F7F6F3"));
     const QColor tableHeaderBg = np.sidebarBg;
@@ -250,6 +365,7 @@ body {
     color: @TEXT@;
     background-color: @BASE@;
     margin: 24px 32px;
+    max-width: 860px;
 }
 h1, h2, h3, h4, h5, h6 {
     color: @TEXT@;
@@ -267,7 +383,7 @@ p {
     margin-bottom: 10px;
 }
 a {
-    color: @TEXT@;
+    color: @ACCENT@;
     text-decoration: underline;
 }
 ul, ol {
@@ -276,6 +392,10 @@ ul, ol {
 }
 li {
     margin-bottom: 4px;
+}
+img {
+    max-width: 100%;
+    height: auto;
 }
 blockquote {
     margin: 10px 0 12px 0;
@@ -338,25 +458,6 @@ del {
     color: @MUTED@;
     font-weight: 700;
 }
-blockquote.callout {
-    font-style: normal;
-    color: @TEXT@;
-    background-color: @QUOTE_BG@;
-    border-left: none;
-    border-radius: 6px;
-    padding: 12px 16px;
-}
-blockquote.callout-tip {
-    background-color: @QUOTE_BG@;
-    border-left: 3px solid #2B8A5B;
-}
-blockquote.callout-warning {
-    background-color: @QUOTE_BG@;
-    border-left: 3px solid #D97706;
-}
-.callout-label {
-    color: @TEXT@;
-}
 details {
     margin: 8px 0 10px 0;
     padding: 8px 12px;
@@ -365,6 +466,7 @@ details {
 }
 summary {
     font-weight: 600;
+    cursor: pointer;
     margin-bottom: 4px;
 }
 )");
@@ -384,10 +486,12 @@ summary {
     return css;
 }
 
-QString MarkdownRenderer::renderHtml(const QString& markdown, const QPalette& palette) const
+QString MarkdownRenderer::renderHtml(const QString& markdown,
+                                     const QPalette& palette,
+                                     bool forExternalExport) const
 {
-    const QString css = buildStyleSheet(palette);
-    const QString body = renderBodyFragment(markdown);
+    const QString css = buildStyleSheet(palette, forExternalExport);
+    const QString body = renderBodyFragment(markdown, palette, forExternalExport);
 
     return QStringLiteral(
                "<!DOCTYPE html>"

@@ -1,7 +1,8 @@
 #include "SlashCommandMenu.h"
 
-#include <QApplication>
-#include <QColor>
+#include "NotionTheme.h"
+#include "UiUtils.h"
+
 #include <QDate>
 #include <QEvent>
 #include <QFont>
@@ -9,31 +10,11 @@
 #include <QLabel>
 #include <QListWidget>
 #include <QListWidgetItem>
-#include <QPalette>
 #include <QRect>
 #include <QScreen>
 #include <QVBoxLayout>
 
 #include <algorithm>
-
-namespace {
-
-QColor blendColor(const QColor& a, const QColor& b, qreal t)
-{
-    const qreal clamped = std::clamp(t, 0.0, 1.0);
-    return QColor::fromRgbF(
-        a.redF() * (1.0 - clamped) + b.redF() * clamped,
-        a.greenF() * (1.0 - clamped) + b.greenF() * clamped,
-        a.blueF() * (1.0 - clamped) + b.blueF() * clamped,
-        1.0);
-}
-
-QString toCssHex(const QColor& c)
-{
-    return c.name(QColor::HexRgb);
-}
-
-} // namespace
 
 SlashCommandMenu::SlashCommandMenu(QWidget* parent)
     : QFrame(parent, Qt::Tool | Qt::FramelessWindowHint | Qt::WindowDoesNotAcceptFocus)
@@ -41,7 +22,7 @@ SlashCommandMenu::SlashCommandMenu(QWidget* parent)
     setObjectName(QStringLiteral("SlashCommandMenu"));
     setAttribute(Qt::WA_ShowWithoutActivating);
     setFocusPolicy(Qt::NoFocus);
-    setFixedWidth(300);
+    setFixedWidth(308);
 
     auto* layout = new QVBoxLayout(this);
     layout->setContentsMargins(6, 6, 6, 6);
@@ -188,10 +169,14 @@ bool SlashCommandMenu::hasMatches() const
 
 void SlashCommandMenu::changeEvent(QEvent* event)
 {
-    static const void* inCall = nullptr;
-    if (inCall == this) return;
-    struct Guard { const void*& p; const void* prev; ~Guard() { p = prev; } } guard{inCall, inCall};
-    inCall = this;
+    if (m_inChangeEvent) {
+        return;
+    }
+    m_inChangeEvent = true;
+    struct Guard {
+        bool& f;
+        ~Guard() { f = false; }
+    } guard{m_inChangeEvent};
 
     QFrame::changeEvent(event);
     if (event->type() == QEvent::PaletteChange || event->type() == QEvent::ApplicationPaletteChange) {
@@ -207,7 +192,9 @@ void SlashCommandMenu::onItemClicked(QListWidgetItem* item)
     const int row = m_listWidget->row(item);
     if (row >= 0 && row < m_filteredCommands.size()) {
         m_listWidget->setCurrentRow(row);
-        acceptCurrentSelection();
+        if (!acceptCurrentSelection()) {
+            hide();
+        }
     }
 }
 
@@ -230,7 +217,7 @@ void SlashCommandMenu::rebuildList(const QString& filterText)
         auto* item = new QListWidgetItem(
             QStringLiteral("%1   %2  —  %3").arg(cmd.icon, cmd.title, cmd.description),
             m_listWidget);
-        item->setSizeHint(QSize(276, 30));
+        item->setSizeHint(QSize(284, 30));
     }
 
     if (m_listWidget->count() > 0) {
@@ -243,24 +230,20 @@ void SlashCommandMenu::rebuildList(const QString& filterText)
 
 void SlashCommandMenu::applyPaletteStyle()
 {
-    const QPalette pal = palette();
-    const QColor base = pal.color(QPalette::Base);
-    const QColor text = pal.color(QPalette::Text);
-    const QColor highlight = pal.color(QPalette::Highlight);
-    const QColor highlightText = pal.color(QPalette::HighlightedText);
-    const bool dark = base.lightnessF() < 0.5;
-
-    const QColor popupBg = dark ? blendColor(base, QColor(255, 255, 255), 0.05) : base;
-    const QColor border = blendColor(text, base, dark ? 0.76 : 0.80);
-    const QColor muted = blendColor(text, base, dark ? 0.42 : 0.46);
+    const NotionPalette np = NotionTheme::paletteFor(palette());
 
     setStyleSheet(
         QStringLiteral(
             "QFrame#SlashCommandMenu { background-color: %1; border: 1px solid %2; border-radius: 8px; }"
             "QListWidget { background: transparent; color: %3; outline: none; }"
             "QListWidget::item { padding: 4px 8px; border-radius: 4px; }"
-            "QListWidget::item:selected { background-color: %4; color: %5; }")
-            .arg(toCssHex(popupBg), toCssHex(border), toCssHex(text), toCssHex(highlight), toCssHex(highlightText)));
+            "QListWidget::item:hover { background-color: %4; }"
+            "QListWidget::item:selected { background-color: %5; color: %3; }")
+            .arg(UiUtils::toCssHex(np.elevatedBg),
+                 UiUtils::toCssHex(np.strongBorder),
+                 UiUtils::toCssHex(np.textPrimary),
+                 UiUtils::toCssHex(np.subtleBg),
+                 UiUtils::toCssHex(np.activeBg)));
 
-    m_headerLabel->setStyleSheet(QStringLiteral("color: %1;").arg(toCssHex(muted)));
+    m_headerLabel->setStyleSheet(QStringLiteral("color: %1;").arg(UiUtils::toCssHex(np.textTertiary)));
 }

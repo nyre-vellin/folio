@@ -2,11 +2,16 @@
 
 #include <QApplication>
 #include <QFontDatabase>
+#include <QGuiApplication>
+#include <QSettings>
 #include <QStyleHints>
 
 #include <array>
 
 namespace {
+
+constexpr auto kSettingsThemeModeKey = "ui/themeMode";
+NotionTheme::ThemeMode g_themeMode = NotionTheme::ThemeMode::System;
 
 struct PillPair {
     const char* lightBg;
@@ -26,61 +31,136 @@ constexpr std::array<PillPair, 8> kNotionPills = {{
     {"#E3E2E0", "#32302C", "#333333", "#C7C6C2"}, // Warm Gray
 }};
 
+bool detectSystemDark(const QPalette& systemPalette)
+{
+#if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
+    if (const auto* hints = QGuiApplication::styleHints()) {
+        const Qt::ColorScheme scheme = hints->colorScheme();
+        if (scheme == Qt::ColorScheme::Dark) {
+            return true;
+        }
+        if (scheme == Qt::ColorScheme::Light) {
+            return false;
+        }
+    }
+#endif
+    const QColor sysBase = systemPalette.color(QPalette::Base);
+    const QColor sysWindow = systemPalette.color(QPalette::Window);
+    return sysBase.lightness() < 128 || sysWindow.lightness() < 128;
+}
+
 } // namespace
+
+void NotionTheme::loadSavedThemeMode()
+{
+    QSettings settings;
+    const int saved = settings.value(QString::fromLatin1(kSettingsThemeModeKey), 0).toInt();
+    if (saved == static_cast<int>(ThemeMode::Light)) {
+        g_themeMode = ThemeMode::Light;
+    } else if (saved == static_cast<int>(ThemeMode::Dark)) {
+        g_themeMode = ThemeMode::Dark;
+    } else {
+        g_themeMode = ThemeMode::System;
+    }
+}
+
+NotionTheme::ThemeMode NotionTheme::themeMode() noexcept
+{
+    return g_themeMode;
+}
+
+void NotionTheme::setThemeMode(ThemeMode mode)
+{
+    g_themeMode = mode;
+    QSettings().setValue(QString::fromLatin1(kSettingsThemeModeKey), static_cast<int>(mode));
+    if (auto* app = qobject_cast<QApplication*>(QCoreApplication::instance())) {
+        applyToApplication(*app);
+    }
+}
+
+NotionPalette NotionTheme::lightPalette()
+{
+    NotionPalette np;
+    np.isDark = false;
+    np.canvasBg = QColor(QStringLiteral("#FFFFFF"));
+    np.sidebarBg = QColor(QStringLiteral("#F7F7F5"));
+    np.elevatedBg = QColor(QStringLiteral("#FFFFFF"));
+    np.subtleBg = QColor(QStringLiteral("#EFEFED"));
+    np.activeBg = QColor(QStringLiteral("#E8E8E5"));
+    np.border = QColor(QStringLiteral("#E9E9E7"));
+    np.strongBorder = QColor(QStringLiteral("#DCDCD8"));
+
+    np.textPrimary = QColor(QStringLiteral("#37352F"));
+    np.textSecondary = QColor(QStringLiteral("#787774"));
+    np.textTertiary = QColor(QStringLiteral("#A4A39F"));
+
+    np.accent = QColor(QStringLiteral("#2383E2"));
+    np.accentHover = QColor(QStringLiteral("#1A6DC4"));
+    np.danger = QColor(QStringLiteral("#E03E3E"));
+    np.starGold = QColor(QStringLiteral("#DFAB01"));
+    return np;
+}
+
+NotionPalette NotionTheme::darkPalette()
+{
+    NotionPalette np;
+    np.isDark = true;
+    np.canvasBg = QColor(QStringLiteral("#191919"));
+    np.sidebarBg = QColor(QStringLiteral("#202020"));
+    np.elevatedBg = QColor(QStringLiteral("#252525"));
+    np.subtleBg = QColor(QStringLiteral("#2C2C2C"));
+    np.activeBg = QColor(QStringLiteral("#333333"));
+    np.border = QColor(QStringLiteral("#2F2F2F"));
+    np.strongBorder = QColor(QStringLiteral("#3D3D3D"));
+
+    np.textPrimary = QColor(QStringLiteral("#D4D4D4"));
+    np.textSecondary = QColor(QStringLiteral("#9B9A97"));
+    np.textTertiary = QColor(QStringLiteral("#6E6D6A"));
+
+    np.accent = QColor(QStringLiteral("#2EAADC"));
+    np.accentHover = QColor(QStringLiteral("#2383E2"));
+    np.danger = QColor(QStringLiteral("#EB5757"));
+    np.starGold = QColor(QStringLiteral("#F2C94C"));
+    return np;
+}
 
 NotionPalette NotionTheme::paletteFor(const QPalette& systemPalette)
 {
-    const QColor sysBase = systemPalette.color(QPalette::Base);
-    const QColor sysWindow = systemPalette.color(QPalette::Window);
-    const bool isDark = sysBase.lightness() < 128 || sysWindow.lightness() < 128;
-
-    NotionPalette np;
-    np.isDark = isDark;
-
-    if (isDark) {
-        np.canvasBg = QColor(QStringLiteral("#191919"));
-        np.sidebarBg = QColor(QStringLiteral("#202020"));
-        np.elevatedBg = QColor(QStringLiteral("#252525"));
-        np.subtleBg = QColor(QStringLiteral("#2C2C2C"));
-        np.activeBg = QColor(QStringLiteral("#333333"));
-        np.border = QColor(QStringLiteral("#2F2F2F"));
-        np.strongBorder = QColor(QStringLiteral("#3D3D3D"));
-
-        np.textPrimary = QColor(QStringLiteral("#D4D4D4"));
-        np.textSecondary = QColor(QStringLiteral("#9B9A97"));
-        np.textTertiary = QColor(QStringLiteral("#6E6D6A"));
-
-        np.accent = QColor(QStringLiteral("#2EAADC"));
-        np.accentHover = QColor(QStringLiteral("#2383E2"));
-        np.danger = QColor(QStringLiteral("#EB5757"));
-        np.starGold = QColor(QStringLiteral("#F2C94C"));
-    } else {
-        np.canvasBg = QColor(QStringLiteral("#FFFFFF"));
-        np.sidebarBg = QColor(QStringLiteral("#F7F7F5"));
-        np.elevatedBg = QColor(QStringLiteral("#FFFFFF"));
-        np.subtleBg = QColor(QStringLiteral("#EFEFED"));
-        np.activeBg = QColor(QStringLiteral("#E8E8E5"));
-        np.border = QColor(QStringLiteral("#E9E9E7"));
-        np.strongBorder = QColor(QStringLiteral("#DCDCD8"));
-
-        np.textPrimary = QColor(QStringLiteral("#37352F"));
-        np.textSecondary = QColor(QStringLiteral("#787774"));
-        np.textTertiary = QColor(QStringLiteral("#A4A39F"));
-
-        np.accent = QColor(QStringLiteral("#2383E2"));
-        np.accentHover = QColor(QStringLiteral("#1A6DC4"));
-        np.danger = QColor(QStringLiteral("#E03E3E"));
-        np.starGold = QColor(QStringLiteral("#DFAB01"));
+    if (g_themeMode == ThemeMode::Light) {
+        return lightPalette();
     }
+    if (g_themeMode == ThemeMode::Dark) {
+        return darkPalette();
+    }
+    return detectSystemDark(systemPalette) ? darkPalette() : lightPalette();
+}
 
-    return np;
+QPalette NotionTheme::buildQtPalette(const NotionPalette& np)
+{
+    QPalette pal;
+    pal.setColor(QPalette::Window, np.canvasBg);
+    pal.setColor(QPalette::WindowText, np.textPrimary);
+    pal.setColor(QPalette::Base, np.canvasBg);
+    pal.setColor(QPalette::AlternateBase, np.sidebarBg);
+    pal.setColor(QPalette::ToolTipBase, np.elevatedBg);
+    pal.setColor(QPalette::ToolTipText, np.textPrimary);
+    pal.setColor(QPalette::Text, np.textPrimary);
+    pal.setColor(QPalette::Button, np.elevatedBg);
+    pal.setColor(QPalette::ButtonText, np.textPrimary);
+    pal.setColor(QPalette::Highlight, np.accent);
+    pal.setColor(QPalette::HighlightedText, QColor(Qt::white));
+    pal.setColor(QPalette::Link, np.accent);
+    pal.setColor(QPalette::PlaceholderText, np.textTertiary);
+    pal.setColor(QPalette::Mid, np.border);
+    pal.setColor(QPalette::Disabled, QPalette::Text, np.textTertiary);
+    pal.setColor(QPalette::Disabled, QPalette::ButtonText, np.textTertiary);
+    return pal;
 }
 
 NotionTagColors NotionTheme::tagColors(const QString& seed, bool isDark)
 {
     const QString low = seed.trimmed().toLower();
 
-    // Semantic status matching just like Notion's built-in Status property.
     std::size_t idx = 7;
     if (low == QStringLiteral("done") || low == QStringLiteral("complete")
         || low == QStringLiteral("completed") || low == QStringLiteral("shipped")
@@ -206,6 +286,7 @@ QStatusBar::item {
 }
 QDockWidget {
     color: @TEXT@;
+    background-color: @SIDEBAR@;
     titlebar-close-icon: none;
 }
 QDockWidget::title {
@@ -257,8 +338,33 @@ QDialog {
 
 void NotionTheme::applyToApplication(QApplication& app)
 {
-    const NotionPalette np = paletteFor(app.palette());
-    app.setStyleSheet(buildAppStyleSheet(np));
+    static bool s_applying = false;
+    static bool s_hasSystemPalette = false;
+    static QPalette s_systemPalette;
+
+    if (!s_hasSystemPalette) {
+        s_systemPalette = app.palette();
+        s_hasSystemPalette = true;
+    }
+
+    if (s_applying) {
+        return;
+    }
+    s_applying = true;
+    struct Guard {
+        bool& f;
+        ~Guard() { f = false; }
+    } guard{s_applying};
+
+    if (g_themeMode == ThemeMode::System) {
+        app.setPalette(s_systemPalette);
+        const NotionPalette np = paletteFor(s_systemPalette);
+        app.setStyleSheet(buildAppStyleSheet(np));
+    } else {
+        const NotionPalette np = paletteFor(s_systemPalette);
+        app.setPalette(buildQtPalette(np));
+        app.setStyleSheet(buildAppStyleSheet(np));
+    }
 }
 
 QString NotionTheme::preferredProseFontFamily()

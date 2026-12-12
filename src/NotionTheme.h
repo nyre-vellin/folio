@@ -35,8 +35,24 @@ struct NotionTagColors {
 class NotionTheme final
 {
 public:
-    // Computes authentic Notion color tokens aligned with KDE Plasma's Breeze Light or Dark palette.
+    enum class ThemeMode : int {
+        System = 0,
+        Light = 1,
+        Dark = 2,
+    };
+
+    static void loadSavedThemeMode();
+    [[nodiscard]] static ThemeMode themeMode() noexcept;
+    static void setThemeMode(ThemeMode mode);
+
+    [[nodiscard]] static NotionPalette lightPalette();
+    [[nodiscard]] static NotionPalette darkPalette();
+
+    // Computes authentic Notion color tokens aligned with themeMode() and system palette.
     [[nodiscard]] static NotionPalette paletteFor(const QPalette& systemPalette);
+
+    // Builds a Qt QPalette matching the Notion palette for dialogs and standard controls.
+    [[nodiscard]] static QPalette buildQtPalette(const NotionPalette& np);
 
     // Deterministic Notion pastel pill colors (tags, status badges, Kanban headers).
     [[nodiscard]] static NotionTagColors tagColors(const QString& seed, bool isDark);
@@ -44,7 +60,7 @@ public:
     // Generates a clean, Breeze-harmonized Notion stylesheet (thin scrollbars, flat splitters, rounded menus).
     [[nodiscard]] static QString buildAppStyleSheet(const NotionPalette& np);
 
-    // Applies the global Notion stylesheet cleanly to the running QApplication.
+    // Applies the global Notion palette and stylesheet cleanly to the running QApplication.
     static void applyToApplication(QApplication& app);
 
     // Returns the preferred proportional sans-serif font for Notion-style prose on Fedora KDE.

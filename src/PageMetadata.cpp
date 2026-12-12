@@ -35,6 +35,15 @@ QString quoteYamlScalar(const QString& value)
 
     bool needsQuotes = value.front().isSpace() || value.back().isSpace();
     if (!needsQuotes) {
+        const QChar first = value.front();
+        if (first == QLatin1Char('-') || first == QLatin1Char('?') || first == QLatin1Char('&')
+            || first == QLatin1Char('*') || first == QLatin1Char('!') || first == QLatin1Char('|')
+            || first == QLatin1Char('>') || first == QLatin1Char('%') || first == QLatin1Char('@')
+            || first == QLatin1Char('`')) {
+            needsQuotes = true;
+        }
+    }
+    if (!needsQuotes) {
         for (const QChar ch : value) {
             if (ch == QLatin1Char(':') || ch == QLatin1Char('#') || ch == QLatin1Char('"')
                 || ch == QLatin1Char('\'') || ch == QLatin1Char('[') || ch == QLatin1Char(']')
@@ -96,13 +105,29 @@ QStringList parseInlineYamlList(const QString& raw)
     return out;
 }
 
+bool isIndentedLine(const QString& rawLine)
+{
+    return !rawLine.isEmpty() && (rawLine.front() == QLatin1Char(' ') || rawLine.front() == QLatin1Char('\t'));
+}
+
 void parseYamlBlockLines(const QStringList& lines, PageMetadata& outMeta)
 {
     bool readingTagsList = false;
+    bool inRawExtraBlock = false;
 
-    for (const QString& rawLine : lines) {
+    for (qsizetype idx = 0; idx < lines.size(); ++idx) {
+        const QString& rawLine = lines.at(idx);
         const QString trimmed = rawLine.trimmed();
-        if (trimmed.isEmpty() || trimmed.startsWith(QLatin1Char('#'))) {
+
+        if (trimmed.isEmpty()) {
+            if (inRawExtraBlock) {
+                outMeta.rawExtraLines.append(rawLine);
+            }
+            continue;
+        }
+
+        if (trimmed.startsWith(QLatin1Char('#'))) {
+            outMeta.rawExtraLines.append(rawLine);
             continue;
         }
 
@@ -115,12 +140,27 @@ void parseYamlBlockLines(const QStringList& lines, PageMetadata& outMeta)
         }
         readingTagsList = false;
 
-        const qsizetype colonIdx = trimmed.indexOf(QLatin1Char(':'));
-        if (colonIdx <= 0) {
+        if (inRawExtraBlock) {
+            if (isIndentedLine(rawLine) || trimmed.startsWith(QStringLiteral("- "))) {
+                outMeta.rawExtraLines.append(rawLine);
+                continue;
+            }
+            inRawExtraBlock = false;
+        }
+
+        if (isIndentedLine(rawLine)) {
+            outMeta.rawExtraLines.append(rawLine);
+            inRawExtraBlock = true;
             continue;
         }
 
-        const QString key = trimmed.left(colonIdx).trimmed();
+        const qsizetype colonIdx = trimmed.indexOf(QLatin1Char(':'));
+        if (colonIdx <= 0) {
+            outMeta.rawExtraLines.append(rawLine);
+            continue;
+        }
+
+        const QString key = unquoteYamlScalar(trimmed.left(colonIdx));
         const QString rawValue = trimmed.mid(colonIdx + 1).trimmed();
 
         if (key.compare(QStringLiteral("title"), Qt::CaseInsensitive) == 0) {
@@ -145,7 +185,20 @@ void parseYamlBlockLines(const QStringList& lines, PageMetadata& outMeta)
                 }
             }
         } else {
-            outMeta.properties.append(PageProperty{key, unquoteYamlScalar(rawValue)});
+            // Preserve block lists, nested maps, or multiline scalars verbatim in rawExtraLines.
+            const bool nextIsNested = (idx + 1 < lines.size())
+                && (isIndentedLine(lines.at(idx + 1))
+                    || lines.at(idx + 1).trimmed().startsWith(QStringLiteral("- ")));
+            const bool startsBlockScalar = (rawValue == QStringLiteral("|")
+                                            || rawValue == QStringLiteral(">")
+                                            || rawValue == QStringLiteral("|-")
+                                            || rawValue == QStringLiteral(">-"));
+            if ((rawValue.isEmpty() && nextIsNested) || startsBlockScalar) {
+                outMeta.rawExtraLines.append(rawLine);
+                inRawExtraBlock = true;
+            } else {
+                outMeta.properties.append(PageProperty{key, unquoteYamlScalar(rawValue)});
+            }
         }
     }
 }
@@ -159,7 +212,8 @@ bool PageMetadata::isEmpty() const noexcept
         && cover.trimmed().isEmpty()
         && !favorite
         && tags.isEmpty()
-        && properties.isEmpty();
+        && properties.isEmpty()
+        && rawExtraLines.isEmpty();
 }
 
 void PageMetadataIO::parseDocument(const QString& rawFileContent,
@@ -256,7 +310,11 @@ QString PageMetadataIO::serializeDocument(const PageMetadata& meta, const QStrin
         if (cleanKey.isEmpty()) {
             continue;
         }
-        yaml.append(QStringLiteral("%1: %2").arg(cleanKey, quoteYamlScalar(prop.value.trimmed())));
+        yaml.append(QStringLiteral("%1: %2").arg(quoteYamlScalar(cleanKey), quoteYamlScalar(prop.value.trimmed())));
+    }
+
+    for (const QString& extraLine : meta.rawExtraLines) {
+        yaml.append(extraLine);
     }
 
     yaml.append(QStringLiteral("---"));
@@ -287,7 +345,7 @@ PageMetadata PageMetadataIO::readMetadataOnly(const QString& filePath)
     }
 
     QStringList yamlLines;
-    constexpr int kMaxHeaderLines = 128;
+    constexpr int kMaxHeaderLines = 4096;
     for (int i = 0; i < kMaxHeaderLines && !in.atEnd(); ++i) {
         const QString line = in.readLine();
         const QString trimmed = line.trimmed();

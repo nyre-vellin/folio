@@ -46,6 +46,7 @@ private:
     [[nodiscard]] bool rowMatchesFilter(int row) const;
     void moveCardToGroup(int sourceRow, const QString& targetGroupName);
     void addCardInGroup(const QString& targetGroupName);
+    void editCardDetails(int sourceRow);
     void editCardTitle(int sourceRow);
     void deleteCardRow(int sourceRow);
 
@@ -59,4 +60,5 @@ private:
     bool m_boardActive{false};
     bool m_dirty{true};
     bool m_rebuildScheduled{false};
+    bool m_inChangeEvent{false};
 };

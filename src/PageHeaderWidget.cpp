@@ -1,11 +1,14 @@
 #include "PageHeaderWidget.h"
 
 #include "NotionTheme.h"
+#include "UiUtils.h"
 
 #include <QAction>
 #include <QColor>
 #include <QDialog>
+#include <QDir>
 #include <QEvent>
+#include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFont>
@@ -127,7 +130,7 @@ PageHeaderWidget::PageHeaderWidget(QWidget* parent)
     coverLayout->addStretch(1);
 
     m_coverImageLabel = new QLabel(m_coverBanner);
-    m_coverImageLabel->setScaledContents(true);
+    m_coverImageLabel->setAlignment(Qt::AlignCenter);
     m_coverImageLabel->lower();
     m_coverImageLabel->hide();
 
@@ -143,11 +146,10 @@ PageHeaderWidget::PageHeaderWidget(QWidget* parent)
     m_contentColumn->setMaximumWidth(kCenteredColumnMaxWidth);
 
     auto* contentLayout = new QVBoxLayout(m_contentColumn);
-    // Left margin 40px aligns title text cleanly with MarkdownEditor's 28px gutter + 12px doc margin.
     contentLayout->setContentsMargins(40, 22, 20, 8);
     contentLayout->setSpacing(6);
 
-    // Subtle Notion quick-add action strip ("Add icon", "Add cover", "Add tag", "Add property").
+    // Quick-add action strip
     m_actionsRow = new QWidget(m_contentColumn);
     auto* actionsLayout = new QHBoxLayout(m_actionsRow);
     actionsLayout->setContentsMargins(0, 0, 0, 0);
@@ -178,7 +180,7 @@ PageHeaderWidget::PageHeaderWidget(QWidget* parent)
     actionsLayout->addStretch(1);
     contentLayout->addWidget(m_actionsRow);
 
-    // Large Notion Emoji Icon + 28pt Bold Borderless Editable Title.
+    // Large Notion Emoji Icon + 26pt Bold Borderless Editable Title.
     auto* titleRow = new QHBoxLayout();
     titleRow->setContentsMargins(0, 2, 0, 4);
     titleRow->setSpacing(10);
@@ -208,7 +210,6 @@ PageHeaderWidget::PageHeaderWidget(QWidget* parent)
 
     contentLayout->addLayout(titleRow);
 
-    // Notion Pastel Tag Pills row.
     m_tagsRow = new QWidget(m_contentColumn);
     m_tagsLayout = new QHBoxLayout(m_tagsRow);
     m_tagsLayout->setContentsMargins(0, 2, 0, 2);
@@ -216,7 +217,6 @@ PageHeaderWidget::PageHeaderWidget(QWidget* parent)
     m_tagsRow->hide();
     contentLayout->addWidget(m_tagsRow);
 
-    // Notion Key-Value Properties table.
     m_propertiesContainer = new QWidget(m_contentColumn);
     m_propertiesLayout = new QVBoxLayout(m_propertiesContainer);
     m_propertiesLayout->setContentsMargins(0, 2, 0, 4);
@@ -236,6 +236,11 @@ PageHeaderWidget::PageHeaderWidget(QWidget* parent)
     rootLayout->addLayout(m_contentCenterRow);
 
     applyPaletteStyles();
+}
+
+void PageHeaderWidget::setVaultPath(const QString& vaultPath)
+{
+    m_vaultPath = vaultPath;
 }
 
 void PageHeaderWidget::setMetadata(const PageMetadata& meta, const QString& fallbackTitle)
@@ -294,16 +299,21 @@ void PageHeaderWidget::clear()
     m_suppressSignals = true;
     m_meta = PageMetadata{};
     m_fallbackTitle.clear();
+    m_coverSourcePixmap = QPixmap{};
     refreshVisuals();
     m_suppressSignals = false;
 }
 
 void PageHeaderWidget::changeEvent(QEvent* event)
 {
-    static const void* inCall = nullptr;
-    if (inCall == this) return;
-    struct Guard { const void*& p; const void* prev; ~Guard() { p = prev; } } guard{inCall, inCall};
-    inCall = this;
+    if (m_inChangeEvent) {
+        return;
+    }
+    m_inChangeEvent = true;
+    struct Guard {
+        bool& f;
+        ~Guard() { f = false; }
+    } guard{m_inChangeEvent};
 
     QWidget::changeEvent(event);
     if (event->type() == QEvent::PaletteChange || event->type() == QEvent::ApplicationPaletteChange) {
@@ -318,6 +328,7 @@ void PageHeaderWidget::resizeEvent(QResizeEvent* event)
     QWidget::resizeEvent(event);
     if (m_coverImageLabel && m_coverImageLabel->isVisible() && m_coverBanner) {
         m_coverImageLabel->setGeometry(m_coverBanner->rect());
+        updateCoverScaledPixmap();
     }
 }
 
@@ -367,7 +378,7 @@ void PageHeaderWidget::onIconClicked()
             m_meta.icon,
             &ok);
         if (ok && !custom.trimmed().isEmpty()) {
-            m_meta.icon = custom.trimmed().left(4);
+            m_meta.icon = UiUtils::truncateGraphemes(custom.trimmed(), 2);
             refreshVisuals();
             emit metadataChanged();
             picker.accept();
@@ -410,13 +421,35 @@ void PageHeaderWidget::onAddOrChangeCover()
         const QString path = QFileDialog::getOpenFileName(
             this,
             tr("Choose Cover Image"),
-            QString{},
+            m_vaultPath.isEmpty() ? QString{} : m_vaultPath,
             tr("Images (*.png *.jpg *.jpeg *.webp *.bmp)"));
-        if (!path.isEmpty()) {
-            m_meta.cover = path;
-            refreshVisuals();
-            emit metadataChanged();
+        if (path.isEmpty()) {
+            return;
         }
+
+        QString storedCover = path;
+        if (!m_vaultPath.isEmpty()) {
+            const QFileInfo srcInfo(path);
+            const QString canonSrc = srcInfo.canonicalFilePath();
+            const QString canonVault = QFileInfo(m_vaultPath).canonicalFilePath();
+            if (!canonVault.isEmpty() && canonSrc.startsWith(canonVault + QLatin1Char('/'))) {
+                storedCover = QDir(canonVault).relativeFilePath(canonSrc);
+            } else {
+                const QString coversDir = QDir(canonVault).filePath(QStringLiteral("assets/covers"));
+                if (QDir().mkpath(coversDir)) {
+                    const QString destPath = UiUtils::uniqueFilePath(
+                        QDir(coversDir).filePath(srcInfo.fileName()),
+                        QStringLiteral("Cover"));
+                    if (QFile::copy(path, destPath)) {
+                        storedCover = QDir(canonVault).relativeFilePath(destPath);
+                    }
+                }
+            }
+        }
+
+        m_meta.cover = storedCover;
+        refreshVisuals();
+        emit metadataChanged();
     });
 
     if (!m_meta.cover.isEmpty()) {
@@ -437,6 +470,7 @@ void PageHeaderWidget::onRemoveCover()
         return;
     }
     m_meta.cover.clear();
+    m_coverSourcePixmap = QPixmap{};
     refreshVisuals();
     emit metadataChanged();
 }
@@ -486,19 +520,32 @@ void PageHeaderWidget::onAddPropertyClicked()
         return;
     }
 
+    qsizetype existingIdx = -1;
+    for (qsizetype i = 0; i < m_meta.properties.size(); ++i) {
+        if (m_meta.properties.at(i).key.compare(cleanKey, Qt::CaseInsensitive) == 0) {
+            existingIdx = i;
+            break;
+        }
+    }
+
+    const QString existingVal = (existingIdx >= 0) ? m_meta.properties.at(existingIdx).value : QString{};
     bool okVal = false;
     const QString val = QInputDialog::getText(
         this,
-        tr("Property Value"),
+        existingIdx >= 0 ? tr("Update Property") : tr("Property Value"),
         tr("Value for \"%1\":").arg(cleanKey),
         QLineEdit::Normal,
-        QString{},
+        existingVal,
         &okVal);
     if (!okVal) {
         return;
     }
 
-    m_meta.properties.append(PageProperty{cleanKey, val.trimmed()});
+    if (existingIdx >= 0) {
+        m_meta.properties[existingIdx].value = val.trimmed();
+    } else {
+        m_meta.properties.append(PageProperty{cleanKey, val.trimmed()});
+    }
     refreshPropertiesUi();
     emit metadataChanged();
 }
@@ -523,10 +570,50 @@ void PageHeaderWidget::refreshVisuals()
     refreshPropertiesUi();
 }
 
+QString PageHeaderWidget::resolveCoverPath(const QString& coverValue) const
+{
+    const QFileInfo info(coverValue);
+    if (info.isAbsolute()) {
+        return coverValue;
+    }
+    if (!m_vaultPath.isEmpty()) {
+        return QDir(m_vaultPath).filePath(coverValue);
+    }
+    return coverValue;
+}
+
+void PageHeaderWidget::updateCoverScaledPixmap()
+{
+    if (m_coverSourcePixmap.isNull() || !m_coverImageLabel || !m_coverBanner) {
+        return;
+    }
+
+    const QSize targetSize = m_coverBanner->size();
+    if (targetSize.width() <= 0 || targetSize.height() <= 0) {
+        return;
+    }
+
+    const qreal dpr = m_coverBanner->devicePixelRatioF();
+    const QSize pixelSize(
+        static_cast<int>(targetSize.width() * dpr),
+        static_cast<int>(targetSize.height() * dpr));
+
+    QPixmap scaled = m_coverSourcePixmap.scaled(
+        pixelSize,
+        Qt::KeepAspectRatioByExpanding,
+        Qt::SmoothTransformation);
+    const int cropX = std::max(0, (scaled.width() - pixelSize.width()) / 2);
+    const int cropY = std::max(0, (scaled.height() - pixelSize.height()) / 2);
+    QPixmap cropped = scaled.copy(cropX, cropY, pixelSize.width(), pixelSize.height());
+    cropped.setDevicePixelRatio(dpr);
+    m_coverImageLabel->setPixmap(cropped);
+}
+
 void PageHeaderWidget::refreshCoverBanner()
 {
     const QString cover = m_meta.cover.trimmed();
     if (cover.isEmpty()) {
+        m_coverSourcePixmap = QPixmap{};
         m_coverBanner->hide();
         m_coverImageLabel->hide();
         return;
@@ -535,6 +622,7 @@ void PageHeaderWidget::refreshCoverBanner()
     m_coverBanner->show();
 
     if (const CoverPreset* preset = findCoverPreset(cover)) {
+        m_coverSourcePixmap = QPixmap{};
         m_coverImageLabel->hide();
         m_coverBanner->setStyleSheet(
             QStringLiteral(
@@ -545,19 +633,22 @@ void PageHeaderWidget::refreshCoverBanner()
         return;
     }
 
-    if (QFileInfo::exists(cover)) {
-        const QPixmap pix(cover);
+    const QString resolvedPath = resolveCoverPath(cover);
+    if (QFileInfo::exists(resolvedPath)) {
+        const QPixmap pix(resolvedPath);
         if (!pix.isNull()) {
+            m_coverSourcePixmap = pix;
             m_coverBanner->setStyleSheet(QStringLiteral(
                 "QFrame#PageCoverBanner { background-color: #1E293B; border: none; }"));
-            m_coverImageLabel->setPixmap(pix);
             m_coverImageLabel->setGeometry(m_coverBanner->rect());
             m_coverImageLabel->show();
             m_coverImageLabel->lower();
+            updateCoverScaledPixmap();
             return;
         }
     }
 
+    m_coverSourcePixmap = QPixmap{};
     m_coverImageLabel->hide();
     m_coverBanner->setStyleSheet(QStringLiteral(
         "QFrame#PageCoverBanner { "

@@ -174,6 +174,9 @@ void SheetModel::loadFromSheetData(const SheetData& data)
     beginResetModel();
 
     m_sheetName = data.sheetName.isEmpty() ? QStringLiteral("Sheet1") : data.sheetName;
+    m_availableSheets = data.availableSheets.isEmpty() ? QStringList{m_sheetName} : data.availableSheets;
+    m_activeSheetIndex = std::clamp(data.activeSheetIndex, 0, static_cast<int>(m_availableSheets.size()) - 1);
+
     m_rawCells = data.rows;
     m_colCount = data.columnCount;
 
@@ -212,6 +215,8 @@ SheetData SheetModel::toSheetData() const
     out.rows = m_rawCells;
     out.columnCount = m_colCount;
     out.sheetName = m_sheetName;
+    out.availableSheets = m_availableSheets;
+    out.activeSheetIndex = m_activeSheetIndex;
     return out;
 }
 
@@ -224,10 +229,27 @@ void SheetModel::clear()
     m_evaluatedCells.clear();
     m_colCount = 0;
     m_sheetName = QStringLiteral("Sheet1");
+    m_availableSheets.clear();
+    m_activeSheetIndex = 0;
     endResetModel();
 
     m_undoStack->setClean();
     setModified(false);
+}
+
+QString SheetModel::sheetName() const noexcept
+{
+    return m_sheetName;
+}
+
+QStringList SheetModel::availableSheets() const noexcept
+{
+    return m_availableSheets;
+}
+
+int SheetModel::activeSheetIndex() const noexcept
+{
+    return m_activeSheetIndex;
 }
 
 QString SheetModel::rawValue(int row, int col) const
@@ -289,7 +311,7 @@ SheetModel::NumericSelectionStats SheetModel::computeNumericStats(const QModelIn
         seen.insert(key);
 
         const FormulaEvaluator::EvalResult& eval = m_evaluatedCells.at(r).at(c);
-        if (eval.isNumeric && !eval.isError) {
+        if (eval.isNumeric && !eval.isBoolean && !eval.isError) {
             stats.sum += eval.numericValue;
             ++stats.numericCount;
         }
@@ -324,6 +346,23 @@ void SheetModel::markClean()
 {
     m_undoStack->setClean();
     setModified(false);
+}
+
+void SheetModel::setCellsBatch(QVector<SheetCellChange> changes, const QString& undoText)
+{
+    QVector<SheetCellChange> filtered;
+    filtered.reserve(changes.size());
+    for (const SheetCellChange& ch : changes) {
+        if (ch.row >= 0 && ch.row < rowCount() && ch.col >= 0 && ch.col < columnCount()) {
+            const QString current = rawValue(ch.row, ch.col);
+            if (current != ch.newValue) {
+                filtered.append(SheetCellChange{ch.row, ch.col, current, ch.newValue});
+            }
+        }
+    }
+    if (!filtered.isEmpty()) {
+        m_undoStack->push(new SetCellsBatchCommand(this, std::move(filtered), undoText));
+    }
 }
 
 void SheetModel::appendRow()
@@ -710,13 +749,17 @@ void SheetModel::recalculateAll(bool emitChanges)
         return rawValue(r, c);
     };
 
+    const QVector<QVector<FormulaEvaluator::EvalResult>> nextGrid =
+        FormulaEvaluator::evaluateSheet(rows, cols, lookup);
+
     for (int r = 0; r < rows; ++r) {
         for (int c = 0; c < cols; ++c) {
-            const FormulaEvaluator::EvalResult nextEval = FormulaEvaluator::evaluateCell(r, c, lookup);
+            const FormulaEvaluator::EvalResult& nextEval = nextGrid.at(r).at(c);
             const FormulaEvaluator::EvalResult& prevEval = m_evaluatedCells[r][c];
             const bool changed = (prevEval.displayText != nextEval.displayText)
                 || (prevEval.isError != nextEval.isError)
-                || (prevEval.isNumeric != nextEval.isNumeric);
+                || (prevEval.isNumeric != nextEval.isNumeric)
+                || (prevEval.isBoolean != nextEval.isBoolean);
 
             m_evaluatedCells[r][c] = nextEval;
             if (emitChanges && changed) {

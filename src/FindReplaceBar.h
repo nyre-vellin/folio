@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QTextDocument>
 #include <QWidget>
 
 class QEvent;
@@ -7,6 +8,7 @@ class QLabel;
 class QLineEdit;
 class QPlainTextEdit;
 class QPushButton;
+class QRegularExpression;
 class QToolButton;
 
 class FindReplaceBar final : public QWidget
@@ -37,6 +39,8 @@ private:
     void updateHighlightsAndCounter();
     void clearHighlights();
     [[nodiscard]] bool findMatch(bool backward);
+    [[nodiscard]] QTextDocument::FindFlags buildFindFlags(bool backward) const;
+    [[nodiscard]] QRegularExpression buildSearchRegex() const;
     [[nodiscard]] Qt::CaseSensitivity caseSensitivity() const;
     void prefillFromSelection();
 
@@ -46,6 +50,8 @@ private:
     QWidget* m_replaceRow{nullptr};
     QLabel* m_matchCountLabel{nullptr};
     QToolButton* m_caseButton{nullptr};
+    QToolButton* m_wholeWordButton{nullptr};
+    QToolButton* m_regexButton{nullptr};
     QPushButton* m_prevButton{nullptr};
     QPushButton* m_nextButton{nullptr};
     QPushButton* m_replaceButton{nullptr};

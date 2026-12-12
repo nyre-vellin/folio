@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QSortFilterProxyModel>
 #include <QString>
 #include <QWidget>
 
@@ -20,11 +21,24 @@ class QLineEdit;
 class QModelIndex;
 class QPoint;
 class QPushButton;
-class QSortFilterProxyModel;
 class QStackedWidget;
+class QTabBar;
 class QTableView;
 class QTimer;
 class QUndoStack;
+
+// Sort/filter proxy that pins Row 0 (database header row) at the top and never hides it during filtering.
+class SheetProxyModel final : public QSortFilterProxyModel
+{
+    Q_OBJECT
+
+public:
+    explicit SheetProxyModel(QObject* parent = nullptr);
+
+protected:
+    [[nodiscard]] bool filterAcceptsRow(int sourceRow, const QModelIndex& sourceParent) const override;
+    [[nodiscard]] bool lessThan(const QModelIndex& sourceLeft, const QModelIndex& sourceRight) const override;
+};
 
 class SheetWidget final : public QWidget
 {
@@ -33,8 +47,9 @@ class SheetWidget final : public QWidget
 public:
     explicit SheetWidget(QWidget* parent = nullptr);
 
-    bool loadFile(const QString& filePath, QString* errorOut = nullptr);
+    bool loadFile(const QString& filePath, QString* errorOut = nullptr, int sheetIndex = 0);
     bool saveFile(QString* errorOut = nullptr);
+    void updateFilePath(const QString& newPath);
     void clear();
 
     void undo();
@@ -79,6 +94,7 @@ private slots:
     void onFilterTextChanged(const QString& text);
     void onViewToggleClicked(int id);
     void onGroupByColumnChanged(int index);
+    void onSheetTabChanged(int index);
     void refreshGroupByCombo(bool autoSelectRecommended = false);
     void onAddRow();
     void onNewDatabaseItem();
@@ -96,17 +112,21 @@ private:
     void pasteClipboardAtCurrentCell();
     void deleteSelectedCells();
     void syncFormulaBarFromCurrentCell();
+    void syncSheetTabsFromModel();
     void updateWatchedSheetFile(const QString& filePath);
+    void saveSheetViewPreferences() const;
+    void restoreSheetViewPreferences();
     void applyNotionStyles();
     [[nodiscard]] QModelIndex currentSourceIndex() const;
 
     SheetModel* m_model{nullptr};
-    QSortFilterProxyModel* m_proxyModel{nullptr};
+    SheetProxyModel* m_proxyModel{nullptr};
     SheetCellDelegate* m_delegate{nullptr};
     QStackedWidget* m_viewStack{nullptr};
     QTableView* m_tableView{nullptr};
     KanbanView* m_kanbanView{nullptr};
     GalleryView* m_galleryView{nullptr};
+    QTabBar* m_sheetTabBar{nullptr};
 
     QFrame* m_topBarContainer{nullptr};
     QFrame* m_formulaBarContainer{nullptr};
@@ -135,4 +155,5 @@ private:
     QString m_filePath;
     qint64 m_lastKnownMtimeMs{0};
     bool m_promptingReload{false};
+    bool m_inChangeEvent{false};
 };

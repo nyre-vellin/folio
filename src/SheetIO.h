@@ -1,11 +1,14 @@
 #pragma once
 
 #include <QString>
+#include <QStringList>
 #include <QVector>
 
 struct SheetData {
     QVector<QVector<QString>> rows;
     QString sheetName{QStringLiteral("Sheet1")};
+    QStringList availableSheets;
+    int activeSheetIndex{0};
     int columnCount{0};
 };
 
@@ -20,7 +23,8 @@ public:
 
     [[nodiscard]] static bool loadSheet(const QString& filePath,
                                         SheetData& outData,
-                                        QString* errorOut = nullptr);
+                                        QString* errorOut = nullptr,
+                                        int sheetIndex = 0);
     [[nodiscard]] static bool saveSheet(const QString& filePath,
                                         const SheetData& data,
                                         QString* errorOut = nullptr);
@@ -34,10 +38,12 @@ public:
 
     [[nodiscard]] static bool loadXlsx(const QString& filePath,
                                        SheetData& outData,
-                                       QString* errorOut = nullptr);
+                                       QString* errorOut = nullptr,
+                                       int sheetIndex = 0);
     [[nodiscard]] static bool saveXlsx(const QString& filePath,
                                        const SheetData& data,
                                        QString* errorOut = nullptr);
 
     [[nodiscard]] static QString extractCsvTextForIndex(const QString& filePath);
+    [[nodiscard]] static QString extractXlsxTextForIndex(const QString& filePath);
 };

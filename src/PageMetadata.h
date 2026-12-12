@@ -1,6 +1,5 @@
 #pragma once
 
-#include <QPair>
 #include <QString>
 #include <QStringList>
 #include <QVector>
@@ -15,10 +14,11 @@ struct PageProperty {
 struct PageMetadata {
     QString title;
     QString icon;
-    QString cover; // Empty, "preset:<id>", or local file path
+    QString cover; // Empty, "preset:<id>", vault-relative path, or local file path
     bool favorite{false};
     QStringList tags;
     QVector<PageProperty> properties;
+    QStringList rawExtraLines; // Preserves unknown nested YAML, block lists, comments, or multiline scalars
 
     [[nodiscard]] bool isEmpty() const noexcept;
     bool operator==(const PageMetadata& other) const = default;

@@ -12,19 +12,23 @@
 #include "SheetWidget.h"
 #include "TemplateManager.h"
 #include "TrashDialog.h"
+#include "UiUtils.h"
 #include "VaultIndex.h"
 #include "VaultSidebar.h"
 
 #include <QAction>
+#include <QActionGroup>
 #include <QApplication>
 #include <QCloseEvent>
 #include <QColor>
+#include <QDateTime>
 #include <QDir>
 #include <QDockWidget>
 #include <QEvent>
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QFileSystemWatcher>
 #include <QFont>
 #include <QFontMetricsF>
 #include <QFrame>
@@ -34,10 +38,14 @@
 #include <QLabel>
 #include <QLayoutItem>
 #include <QLineEdit>
+#include <QMarginsF>
 #include <QMenu>
 #include <QMenuBar>
 #include <QMessageBox>
+#include <QPageLayout>
+#include <QPageSize>
 #include <QPalette>
+#include <QPdfWriter>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QSaveFile>
@@ -63,20 +71,14 @@
 
 namespace {
 constexpr auto kSettingsGeometryKey = "window/geometry";
+constexpr auto kSettingsWindowStateKey = "window/dockState";
 constexpr auto kSettingsMainSplitterKey = "window/mainSplitter";
 constexpr auto kSettingsEditorZoomKey = "editor/zoomDelta";
 constexpr auto kSettingsFullWidthKey = "editor/fullWidth";
 constexpr auto kSettingsShowMenuBarKey = "window/showMenuBar";
+constexpr auto kSettingsAutoSaveKey = "editor/autoSave";
 constexpr auto kSettingsLastActiveFileKey = "session/lastActiveFile";
 constexpr int kEditorTabSpaces = 4;
-
-bool isValidFileName(const QString& name)
-{
-    if (name.isEmpty() || name == QStringLiteral(".") || name == QStringLiteral("..")) {
-        return false;
-    }
-    return !name.contains(QLatin1Char('/')) && !name.contains(QLatin1Char('\\'));
-}
 
 int countWords(const QString& text)
 {
@@ -91,12 +93,6 @@ int countWords(const QString& text)
         }
     }
     return words;
-}
-
-bool isSupportedDocumentFile(const QString& filePath)
-{
-    return filePath.endsWith(QStringLiteral(".md"), Qt::CaseInsensitive)
-        || SheetIO::isSheetFile(filePath);
 }
 } // namespace
 
@@ -122,6 +118,25 @@ MainWindow::MainWindow(QWidget* parent)
     m_wordCountTimer->setSingleShot(true);
     m_wordCountTimer->setInterval(kWordCountDebounceMs);
     connect(m_wordCountTimer, &QTimer::timeout, this, &MainWindow::updateMarkdownStatsNow);
+
+    m_autoSaveTimer = new QTimer(this);
+    m_autoSaveTimer->setSingleShot(true);
+    m_autoSaveTimer->setInterval(kAutoSaveDebounceMs);
+    connect(m_autoSaveTimer, &QTimer::timeout, this, &MainWindow::onAutoSaveTimeout);
+
+    m_mdFileWatcher = new QFileSystemWatcher(this);
+    connect(m_mdFileWatcher,
+            &QFileSystemWatcher::fileChanged,
+            this,
+            &MainWindow::onWatchedMarkdownFileChanged);
+
+    m_mdExternalChangeTimer = new QTimer(this);
+    m_mdExternalChangeTimer->setSingleShot(true);
+    m_mdExternalChangeTimer->setInterval(kExternalMdDebounceMs);
+    connect(m_mdExternalChangeTimer,
+            &QTimer::timeout,
+            this,
+            &MainWindow::handleExternalMarkdownChange);
 
     applyNotionChromeStyles();
     restoreWindowState();
@@ -225,6 +240,14 @@ void MainWindow::setupCentralWorkspace()
 
     m_sidebar = new VaultSidebar(m_mainSplitter);
     m_sidebar->setVaultIndex(m_vaultIndex);
+    m_sidebar->setBeforeModifyPathCheck([this](const QString& targetPath) {
+        if (m_currentFilePath.isEmpty() || targetPath.isEmpty()) {
+            return true;
+        }
+        const bool affectsActive = (m_currentFilePath == targetPath)
+            || m_currentFilePath.startsWith(targetPath + QLatin1Char('/'));
+        return affectsActive ? maybeSave() : true;
+    });
     connect(m_sidebar, &VaultSidebar::vaultChanged, this, &MainWindow::onVaultChanged);
     connect(m_sidebar, &VaultSidebar::fileSelected, this, &MainWindow::onFileSelected);
     connect(m_sidebar, &VaultSidebar::noteCreated, this, &MainWindow::onNoteCreatedInSidebar);
@@ -314,6 +337,25 @@ void MainWindow::setupCentralWorkspace()
             this,
             &MainWindow::syncPreviewScroll);
     connect(m_editor, &MarkdownEditor::wikilinkActivated, this, &MainWindow::openOrCreateWikilink);
+    connect(m_editor, &MarkdownEditor::markdownLinkActivated, this, [this](const QString& target) {
+        onPreviewAnchorClicked(QUrl(target));
+    });
+    m_editor->setWikilinkProvider([this](const QString& query) {
+        QVector<VaultIndex::PageSummary> pages = m_vaultIndex ? m_vaultIndex->allPages()
+                                                              : QVector<VaultIndex::PageSummary>{};
+        const QString trimmedQuery = query.trimmed();
+        if (trimmedQuery.isEmpty()) {
+            return pages;
+        }
+        QVector<VaultIndex::PageSummary> filtered;
+        for (const VaultIndex::PageSummary& page : std::as_const(pages)) {
+            if (page.displayTitle.contains(trimmedQuery, Qt::CaseInsensitive)
+                || page.relPath.contains(trimmedQuery, Qt::CaseInsensitive)) {
+                filtered.append(page);
+            }
+        }
+        return filtered;
+    });
 
     pageColumnLayout->addWidget(m_editor, 1);
 
@@ -561,6 +603,40 @@ void MainWindow::setupActionsAndMenus()
     m_exportHtmlAction->setStatusTip(tr("Export the current Markdown page as a standalone offline HTML file"));
     connect(m_exportHtmlAction, &QAction::triggered, this, &MainWindow::exportCurrentPageToHtml);
 
+    m_exportPdfAction = new QAction(tr("Export Page to PDF…"), this);
+    m_exportPdfAction->setStatusTip(tr("Export the current Markdown page as an offline PDF document"));
+    connect(m_exportPdfAction, &QAction::triggered, this, &MainWindow::exportCurrentPageToPdf);
+
+    m_autoSaveAction = new QAction(tr("Auto-Save Changes"), this);
+    m_autoSaveAction->setCheckable(true);
+    m_autoSaveAction->setChecked(false);
+    m_autoSaveAction->setStatusTip(tr("Automatically save edits after a brief pause"));
+    connect(m_autoSaveAction, &QAction::toggled, this, &MainWindow::onAutoSaveToggled);
+
+    m_themeActionGroup = new QActionGroup(this);
+    m_themeActionGroup->setExclusive(true);
+
+    m_themeSystemAction = new QAction(tr("System Default"), this);
+    m_themeSystemAction->setCheckable(true);
+    m_themeActionGroup->addAction(m_themeSystemAction);
+    connect(m_themeSystemAction, &QAction::triggered, this, [this]() {
+        onThemeModeSelected(NotionTheme::ThemeMode::System);
+    });
+
+    m_themeLightAction = new QAction(tr("Light"), this);
+    m_themeLightAction->setCheckable(true);
+    m_themeActionGroup->addAction(m_themeLightAction);
+    connect(m_themeLightAction, &QAction::triggered, this, [this]() {
+        onThemeModeSelected(NotionTheme::ThemeMode::Light);
+    });
+
+    m_themeDarkAction = new QAction(tr("Dark"), this);
+    m_themeDarkAction->setCheckable(true);
+    m_themeActionGroup->addAction(m_themeDarkAction);
+    connect(m_themeDarkAction, &QAction::triggered, this, [this]() {
+        onThemeModeSelected(NotionTheme::ThemeMode::Dark);
+    });
+
     m_openTrashAction = new QAction(tr("Open Trash…"), this);
     m_openTrashAction->setStatusTip(tr("View, restore, or empty deleted local pages"));
     connect(m_openTrashAction, &QAction::triggered, this, &MainWindow::openTrashDialog);
@@ -673,9 +749,15 @@ void MainWindow::setupActionsAndMenus()
     m_pageOptionsMenu = new QMenu(this);
     m_pageOptionsMenu->addAction(m_fullWidthAction);
     m_pageOptionsMenu->addAction(m_showMenuBarAction);
+    m_pageOptionsMenu->addAction(m_autoSaveAction);
+    QMenu* themeMenuPage = m_pageOptionsMenu->addMenu(tr("Appearance"));
+    themeMenuPage->addAction(m_themeSystemAction);
+    themeMenuPage->addAction(m_themeLightAction);
+    themeMenuPage->addAction(m_themeDarkAction);
     m_pageOptionsMenu->addSeparator();
     m_pageOptionsMenu->addAction(m_saveAction);
     m_pageOptionsMenu->addAction(m_exportHtmlAction);
+    m_pageOptionsMenu->addAction(m_exportPdfAction);
     m_pageOptionsMenu->addAction(m_duplicatePageAction);
     m_pageOptionsMenu->addAction(m_moveToTrashAction);
     m_pageOptionsMenu->addSeparator();
@@ -698,7 +780,9 @@ void MainWindow::setupActionsAndMenus()
     fileMenu->addAction(m_newFolderAction);
     fileMenu->addSeparator();
     fileMenu->addAction(m_saveAction);
+    fileMenu->addAction(m_autoSaveAction);
     fileMenu->addAction(m_exportHtmlAction);
+    fileMenu->addAction(m_exportPdfAction);
     fileMenu->addSeparator();
     fileMenu->addAction(m_duplicatePageAction);
     fileMenu->addAction(m_moveToTrashAction);
@@ -722,6 +806,10 @@ void MainWindow::setupActionsAndMenus()
     viewMenu->addAction(m_toggleSidebarAction);
     viewMenu->addAction(m_fullWidthAction);
     viewMenu->addAction(m_showMenuBarAction);
+    QMenu* themeMenuView = viewMenu->addMenu(tr("Appearance"));
+    themeMenuView->addAction(m_themeSystemAction);
+    themeMenuView->addAction(m_themeLightAction);
+    themeMenuView->addAction(m_themeDarkAction);
     viewMenu->addSeparator();
     viewMenu->addAction(m_navBackAction);
     viewMenu->addAction(m_navForwardAction);
@@ -798,7 +886,7 @@ void MainWindow::restoreLastSessionIfIdle()
     }
 
     const QFileInfo info(lastFile);
-    if (!info.exists() || !info.isFile() || !isSupportedDocumentFile(info.fileName())) {
+    if (!info.exists() || !info.isFile() || !UiUtils::isSupportedDocumentFile(info.fileName())) {
         return;
     }
 
@@ -812,7 +900,7 @@ void MainWindow::openNotePath(const QString& filePath)
     }
 
     const QFileInfo info(filePath);
-    if (!info.exists() || !info.isFile()) {
+    if (!info.exists() || !info.isFile() || !UiUtils::isSupportedDocumentFile(info.fileName())) {
         return;
     }
 
@@ -837,6 +925,12 @@ void MainWindow::openNotePath(const QString& filePath)
         m_isLoadingFile = true;
         m_previewDebounceTimer->stop();
         m_wordCountTimer->stop();
+        m_autoSaveTimer->stop();
+        m_mdExternalChangeTimer->stop();
+        if (m_mdFileWatcher && !m_mdFileWatcher->files().isEmpty()) {
+            m_mdFileWatcher->removePaths(m_mdFileWatcher->files());
+        }
+        m_currentMdMtimeMs = 0;
         m_findReplaceBar->closeBar();
 
         QString err;
@@ -904,17 +998,38 @@ void MainWindow::openNotePath(const QString& filePath)
     m_isLoadingFile = true;
     m_previewDebounceTimer->stop();
     m_wordCountTimer->stop();
+    m_autoSaveTimer->stop();
+    m_mdExternalChangeTimer->stop();
+    if (m_mdFileWatcher && !m_mdFileWatcher->files().isEmpty()) {
+        m_mdFileWatcher->removePaths(m_mdFileWatcher->files());
+    }
     m_findReplaceBar->closeBar();
     if (m_activeKind == ActiveDocumentKind::Sheet) {
         m_sheetWidget->clear();
     }
 
+    m_pageHeader->setVaultPath(m_sidebar ? m_sidebar->vaultPath() : QString{});
     m_pageHeader->setMetadata(meta, info.completeBaseName());
     {
         const QSignalBlocker blocker(m_editor);
         m_editor->setReadOnly(false);
+        m_editor->setDocumentContext(
+            m_sidebar ? m_sidebar->vaultPath() : QString{},
+            info.absolutePath());
         m_editor->setPlainText(body);
         m_editor->document()->setModified(false);
+    }
+    if (m_preview) {
+        QStringList searchPaths{info.absolutePath()};
+        if (m_sidebar && !m_sidebar->vaultPath().isEmpty()) {
+            searchPaths.append(m_sidebar->vaultPath());
+        }
+        m_preview->setSearchPaths(searchPaths);
+        m_preview->document()->setBaseUrl(QUrl::fromLocalFile(info.absolutePath() + QLatin1Char('/')));
+    }
+    m_currentMdMtimeMs = info.lastModified().toMSecsSinceEpoch();
+    if (m_mdFileWatcher) {
+        m_mdFileWatcher->addPath(canonicalPath);
     }
     m_metadataDirty = false;
     m_editorCanUndo = false;
@@ -965,19 +1080,32 @@ void MainWindow::closeEvent(QCloseEvent* event)
         return;
     }
 
+    if (m_autoSaveTimer) {
+        m_autoSaveTimer->stop();
+    }
+    if (m_mdExternalChangeTimer) {
+        m_mdExternalChangeTimer->stop();
+    }
     saveWindowState();
     event->accept();
 }
 
 void MainWindow::changeEvent(QEvent* event)
 {
-    static const void* inCall = nullptr;
-    if (inCall == this) return;
-    struct Guard { const void*& p; const void* prev; ~Guard() { p = prev; } } guard{inCall, inCall};
-    inCall = this;
+    if (m_inChangeEvent) {
+        QMainWindow::changeEvent(event);
+        return;
+    }
+    struct Guard {
+        bool& flag;
+        ~Guard() { flag = false; }
+    } guard{m_inChangeEvent};
+    m_inChangeEvent = true;
 
     QMainWindow::changeEvent(event);
-    if (event->type() == QEvent::PaletteChange || event->type() == QEvent::ApplicationPaletteChange) {
+    if (event->type() == QEvent::PaletteChange
+        || event->type() == QEvent::ApplicationPaletteChange
+        || event->type() == QEvent::ThemeChange) {
         applyNotionChromeStyles();
         if (m_activeKind == ActiveDocumentKind::Markdown && m_preview && m_preview->isVisible()) {
             renderPreviewNow();
@@ -988,6 +1116,15 @@ void MainWindow::changeEvent(QEvent* event)
 void MainWindow::onVaultChanged(const QString& vaultPath)
 {
     m_vaultIndex->setVaultPath(vaultPath);
+    if (m_pageHeader) {
+        m_pageHeader->setVaultPath(vaultPath);
+    }
+    if (m_editor) {
+        const QString noteDir = m_currentFilePath.isEmpty()
+            ? vaultPath
+            : QFileInfo(m_currentFilePath).absolutePath();
+        m_editor->setDocumentContext(vaultPath, noteDir);
+    }
 
     if (!m_currentFilePath.isEmpty() && !vaultPath.isEmpty()) {
         const QString relative = QDir(vaultPath).relativeFilePath(m_currentFilePath);
@@ -1013,16 +1150,60 @@ void MainWindow::onNoteCreatedInSidebar(const QString& filePath)
 
 void MainWindow::onFileRenamedInSidebar(const QString& oldPath, const QString& newPath)
 {
-    m_vaultIndex->removeSingleFile(oldPath);
-    m_vaultIndex->indexSingleFile(newPath);
+    const QFileInfo newInfo(newPath);
+    if (newInfo.isDir()) {
+        m_vaultIndex->removeDirectoryPrefix(oldPath);
+    } else {
+        m_vaultIndex->removeSingleFile(oldPath);
+        m_vaultIndex->indexSingleFile(newPath);
+    }
     m_vaultIndex->scheduleIncrementalRescan();
 
+    const QString oldDirPrefix = oldPath + QLatin1Char('/');
+    for (QString& entry : m_navHistory) {
+        if (entry == oldPath) {
+            entry = newPath;
+        } else if (entry.startsWith(oldDirPrefix)) {
+            entry = newPath + entry.mid(oldPath.size());
+        }
+    }
+
     if (!m_currentFilePath.isEmpty()) {
+        const QString previousFilePath = m_currentFilePath;
         if (m_currentFilePath == oldPath) {
             m_currentFilePath = newPath;
-        } else if (m_currentFilePath.startsWith(oldPath + QLatin1Char('/'))) {
+        } else if (m_currentFilePath.startsWith(oldDirPrefix)) {
             m_currentFilePath = newPath + m_currentFilePath.mid(oldPath.size());
         }
+
+        if (m_currentFilePath != previousFilePath) {
+            if (m_activeKind == ActiveDocumentKind::Sheet && m_sheetWidget) {
+                m_sheetWidget->updateFilePath(m_currentFilePath);
+            } else if (m_activeKind == ActiveDocumentKind::Markdown) {
+                const QFileInfo curInfo(m_currentFilePath);
+                if (m_mdFileWatcher) {
+                    if (!m_mdFileWatcher->files().isEmpty()) {
+                        m_mdFileWatcher->removePaths(m_mdFileWatcher->files());
+                    }
+                    m_mdFileWatcher->addPath(m_currentFilePath);
+                }
+                if (m_editor) {
+                    m_editor->setDocumentContext(
+                        m_sidebar ? m_sidebar->vaultPath() : QString{},
+                        curInfo.absolutePath());
+                }
+                if (m_preview) {
+                    QStringList searchPaths{curInfo.absolutePath()};
+                    if (m_sidebar && !m_sidebar->vaultPath().isEmpty()) {
+                        searchPaths.append(m_sidebar->vaultPath());
+                    }
+                    m_preview->setSearchPaths(searchPaths);
+                    m_preview->document()->setBaseUrl(
+                        QUrl::fromLocalFile(curInfo.absolutePath() + QLatin1Char('/')));
+                }
+            }
+        }
+
         QSettings().setValue(QString::fromLatin1(kSettingsLastActiveFileKey), m_currentFilePath);
         if (m_sidebar->hasOpenVault()) {
             m_pathStatusLabel->setText(QDir(m_sidebar->vaultPath()).relativeFilePath(m_currentFilePath));
@@ -1033,11 +1214,20 @@ void MainWindow::onFileRenamedInSidebar(const QString& oldPath, const QString& n
     }
 }
 
-void MainWindow::onFileMovedToTrashInSidebar(const QString& oldPath)
+void MainWindow::onFileMovedToTrashInSidebar(const QString& oldPath, bool wasDirectory)
 {
-    m_vaultIndex->removeSingleFile(oldPath);
-    if (m_currentFilePath == oldPath) {
-        clearActiveDocument();
+    if (wasDirectory) {
+        m_vaultIndex->removeDirectoryPrefix(oldPath);
+        m_vaultIndex->scheduleIncrementalRescan();
+        if (m_currentFilePath == oldPath
+            || m_currentFilePath.startsWith(oldPath + QLatin1Char('/'))) {
+            clearActiveDocument();
+        }
+    } else {
+        m_vaultIndex->removeSingleFile(oldPath);
+        if (m_currentFilePath == oldPath) {
+            clearActiveDocument();
+        }
     }
     statusBar()->showMessage(tr("Moved \"%1\" to Trash").arg(QFileInfo(oldPath).fileName()), 3000);
 }
@@ -1058,6 +1248,7 @@ void MainWindow::onEditorTextChanged()
     }
 
     m_wordCountTimer->start();
+    scheduleAutoSave();
 
     if (!m_preview->isVisible()) {
         return;
@@ -1077,6 +1268,7 @@ void MainWindow::onPageMetadataChanged()
     updateFavoriteButtonState();
     updateActionStates();
     updateWindowTitle();
+    scheduleAutoSave();
 
     if (m_preview && m_preview->isVisible()) {
         m_previewDebounceTimer->start();
@@ -1095,9 +1287,11 @@ void MainWindow::onDocumentModificationChanged(bool modified)
 
 void MainWindow::onSheetModificationChanged(bool modified)
 {
-    Q_UNUSED(modified);
     if (m_isLoadingFile || m_activeKind != ActiveDocumentKind::Sheet) {
         return;
+    }
+    if (modified) {
+        scheduleAutoSave();
     }
     updateActionStates();
     updateWindowTitle();
@@ -1209,6 +1403,128 @@ void MainWindow::onShowMenuBarToggled(bool visible)
     m_showMenuBar = visible;
     menuBar()->setVisible(visible);
     QSettings().setValue(QString::fromLatin1(kSettingsShowMenuBarKey), visible);
+}
+
+void MainWindow::onThemeModeSelected(NotionTheme::ThemeMode mode)
+{
+    NotionTheme::setThemeMode(mode);
+    applyNotionChromeStyles();
+    if (m_activeKind == ActiveDocumentKind::Markdown && m_preview && m_preview->isVisible()) {
+        renderPreviewNow();
+    }
+}
+
+void MainWindow::onAutoSaveToggled(bool enabled)
+{
+    m_autoSaveEnabled = enabled;
+    QSettings().setValue(QString::fromLatin1(kSettingsAutoSaveKey), enabled);
+    if (!enabled && m_autoSaveTimer) {
+        m_autoSaveTimer->stop();
+    } else if (enabled && isActiveDocumentModified()) {
+        scheduleAutoSave();
+    }
+}
+
+void MainWindow::scheduleAutoSave()
+{
+    if (m_autoSaveEnabled && m_autoSaveTimer && !m_isLoadingFile && !m_currentFilePath.isEmpty()) {
+        m_autoSaveTimer->start();
+    }
+}
+
+void MainWindow::onAutoSaveTimeout()
+{
+    if (!m_autoSaveEnabled || m_promptingMdReload || m_currentFilePath.isEmpty() || !isActiveDocumentModified()) {
+        return;
+    }
+    saveCurrentFile();
+}
+
+void MainWindow::onWatchedMarkdownFileChanged(const QString& path)
+{
+    if (m_activeKind != ActiveDocumentKind::Markdown || m_currentFilePath.isEmpty() || path != m_currentFilePath) {
+        return;
+    }
+    m_mdExternalChangeTimer->start();
+}
+
+void MainWindow::handleExternalMarkdownChange()
+{
+    if (m_activeKind != ActiveDocumentKind::Markdown || m_currentFilePath.isEmpty() || m_promptingMdReload) {
+        return;
+    }
+
+    const QFileInfo info(m_currentFilePath);
+    if (!info.exists()) {
+        return;
+    }
+
+    if (m_mdFileWatcher && !m_mdFileWatcher->files().contains(m_currentFilePath)) {
+        m_mdFileWatcher->addPath(m_currentFilePath);
+    }
+
+    const qint64 diskMtime = info.lastModified().toMSecsSinceEpoch();
+    if (diskMtime == m_currentMdMtimeMs) {
+        return;
+    }
+
+    const bool hasUnsavedLocal = isActiveDocumentModified();
+    if (hasUnsavedLocal) {
+        m_promptingMdReload = true;
+        const QMessageBox::StandardButton choice = QMessageBox::question(
+            this,
+            tr("External File Change Detected"),
+            tr("\"%1\" was modified on disk outside Folio.\n\n"
+               "Reload from disk and discard local edits, or keep your current changes?")
+                .arg(info.fileName()),
+            QMessageBox::Yes | QMessageBox::No,
+            QMessageBox::No);
+        m_promptingMdReload = false;
+
+        if (choice != QMessageBox::Yes) {
+            m_currentMdMtimeMs = diskMtime;
+            return;
+        }
+    }
+
+    QFile file(m_currentFilePath);
+    if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        return;
+    }
+    const QString rawContent = QString::fromUtf8(file.readAll());
+    file.close();
+
+    PageMetadata meta;
+    QString body;
+    PageMetadataIO::parseDocument(rawContent, meta, body);
+
+    m_isLoadingFile = true;
+    m_autoSaveTimer->stop();
+    m_pageHeader->setMetadata(meta, info.completeBaseName());
+    {
+        const QSignalBlocker blocker(m_editor);
+        m_editor->setPlainText(body);
+        m_editor->document()->setModified(false);
+    }
+    m_metadataDirty = false;
+    m_editorCanUndo = false;
+    m_editorCanRedo = false;
+    m_currentMdMtimeMs = diskMtime;
+    m_isLoadingFile = false;
+
+    m_cachedWordCount = countWords(body);
+    m_cachedCharCount = static_cast<int>(body.size());
+    updateBreadcrumbs();
+    updateFavoriteButtonState();
+    updateActionStates();
+    updateWindowTitle();
+    updateMarkdownStatusLabel();
+    if (m_preview && m_preview->isVisible()) {
+        renderPreviewNow();
+    }
+    m_vaultIndex->indexSingleFile(m_currentFilePath);
+    refreshBacklinksIfVisible();
+    statusBar()->showMessage(tr("Reloaded %1 from disk").arg(info.fileName()), 3000);
 }
 
 void MainWindow::onFavoriteButtonClicked()
@@ -1326,7 +1642,7 @@ void MainWindow::exportCurrentPageToHtml()
         return;
     }
 
-    const QString html = m_renderer.renderHtml(buildPreviewMarkdown(), palette());
+    const QString html = m_renderer.renderHtml(buildPreviewMarkdown(), palette(), true);
     QSaveFile out(outPath);
     if (!out.open(QIODevice::WriteOnly | QIODevice::Text)) {
         QMessageBox::critical(
@@ -1346,6 +1662,39 @@ void MainWindow::exportCurrentPageToHtml()
     }
 
     statusBar()->showMessage(tr("Exported HTML to %1").arg(QFileInfo(outPath).fileName()), 3500);
+}
+
+void MainWindow::exportCurrentPageToPdf()
+{
+    if (m_activeKind != ActiveDocumentKind::Markdown || m_currentFilePath.isEmpty()) {
+        return;
+    }
+
+    const QFileInfo info(m_currentFilePath);
+    const QString suggested = info.absoluteDir().filePath(info.completeBaseName() + QStringLiteral(".pdf"));
+    const QString outPath = QFileDialog::getSaveFileName(
+        this,
+        tr("Export Page to PDF"),
+        suggested,
+        tr("PDF Documents (*.pdf)"));
+
+    if (outPath.isEmpty()) {
+        return;
+    }
+
+    QPdfWriter writer(outPath);
+    writer.setCreator(QStringLiteral("Folio"));
+    writer.setTitle(m_pageHeader ? m_pageHeader->displayTitle() : info.completeBaseName());
+    writer.setPageSize(QPageSize(QPageSize::A4));
+    writer.setPageMargins(QMarginsF(16.0, 16.0, 16.0, 16.0), QPageLayout::Millimeter);
+    writer.setResolution(96);
+
+    QTextDocument doc;
+    doc.setBaseUrl(QUrl::fromLocalFile(info.absolutePath() + QLatin1Char('/')));
+    doc.setHtml(m_renderer.renderHtml(buildPreviewMarkdown(), palette(), true));
+    doc.print(&writer);
+
+    statusBar()->showMessage(tr("Exported PDF to %1").arg(QFileInfo(outPath).fileName()), 3500);
 }
 
 void MainWindow::openTrashDialog()
@@ -1399,6 +1748,10 @@ void MainWindow::renderPreviewNow()
 {
     if (m_activeKind != ActiveDocumentKind::Markdown) {
         return;
+    }
+    if (m_preview && !m_currentFilePath.isEmpty()) {
+        m_preview->document()->setBaseUrl(
+            QUrl::fromLocalFile(QFileInfo(m_currentFilePath).absolutePath() + QLatin1Char('/')));
     }
     const QString html = m_renderer.renderHtml(buildPreviewMarkdown(), m_preview->palette());
     m_preview->setHtml(html);
@@ -1485,7 +1838,7 @@ void MainWindow::onPreviewAnchorClicked(const QUrl& url)
         }
 
         const QFileInfo targetInfo(candidatePath);
-        const bool supportedFile = isSupportedDocumentFile(targetInfo.fileName());
+        const bool supportedFile = UiUtils::isSupportedDocumentFile(targetInfo.fileName());
 
         if (targetInfo.exists() && targetInfo.isFile() && supportedFile) {
             const QString canonicalTarget = targetInfo.canonicalFilePath();
@@ -1526,7 +1879,7 @@ void MainWindow::openOrCreateWikilink(const QString& rawTarget)
         return;
     }
 
-    if (!isValidFileName(target)) {
+    if (!UiUtils::isValidEntryName(target)) {
         statusBar()->showMessage(tr("Invalid wikilink target: %1").arg(target), 4000);
         return;
     }
@@ -1764,14 +2117,16 @@ void MainWindow::applyPageWidthMode(bool fullWidth)
 void MainWindow::applyNotionChromeStyles()
 {
     const NotionPalette np = NotionTheme::paletteFor(palette());
+    const NotionTheme::ThemeMode activeMode = NotionTheme::themeMode();
 
-    // Sync global Breeze-harmonized Notion stylesheet only when Light/Dark mode changes
+    // Sync global Breeze-harmonized Notion stylesheet only when Light/Dark mode or theme override changes
     // (prevents recursive QEvent::PaletteChange loops on KDE Plasma).
-    if (!m_hasAppliedAppTheme || m_lastAppliedDark != np.isDark) {
+    if (!m_hasAppliedAppTheme || m_lastAppliedDark != np.isDark || m_lastAppliedThemeMode != activeMode) {
         m_hasAppliedAppTheme = true;
         m_lastAppliedDark = np.isDark;
+        m_lastAppliedThemeMode = activeMode;
         if (qApp) {
-            qApp->setStyleSheet(NotionTheme::buildAppStyleSheet(np));
+            NotionTheme::applyToApplication(*qApp);
         }
     }
 
@@ -1878,6 +2233,12 @@ void MainWindow::clearActiveDocument()
     m_isLoadingFile = true;
     m_previewDebounceTimer->stop();
     m_wordCountTimer->stop();
+    m_autoSaveTimer->stop();
+    m_mdExternalChangeTimer->stop();
+    if (m_mdFileWatcher && !m_mdFileWatcher->files().isEmpty()) {
+        m_mdFileWatcher->removePaths(m_mdFileWatcher->files());
+    }
+    m_currentMdMtimeMs = 0;
     m_findReplaceBar->closeBar();
 
     m_pageHeader->clear();
@@ -2108,6 +2469,7 @@ bool MainWindow::saveCurrentFile()
     }
 
     if (m_activeKind == ActiveDocumentKind::Sheet) {
+        m_autoSaveTimer->stop();
         QString err;
         if (!m_sheetWidget->saveFile(&err)) {
             QMessageBox::critical(this, tr("Could Not Save Database"), err);
@@ -2121,8 +2483,16 @@ bool MainWindow::saveCurrentFile()
     }
 
     if (m_activeKind == ActiveDocumentKind::Markdown) {
+        m_autoSaveTimer->stop();
+        if (m_mdFileWatcher) {
+            m_mdFileWatcher->removePath(m_currentFilePath);
+        }
+
         QSaveFile file(m_currentFilePath);
         if (!file.open(QIODevice::WriteOnly | QIODevice::Text)) {
+            if (m_mdFileWatcher && QFileInfo::exists(m_currentFilePath)) {
+                m_mdFileWatcher->addPath(m_currentFilePath);
+            }
             QMessageBox::critical(
                 this,
                 tr("Could Not Save Page"),
@@ -2135,6 +2505,9 @@ bool MainWindow::saveCurrentFile()
             m_editor->toPlainText());
         const QByteArray utf8 = serialized.toUtf8();
         if (file.write(utf8) != utf8.size() || !file.commit()) {
+            if (m_mdFileWatcher && QFileInfo::exists(m_currentFilePath)) {
+                m_mdFileWatcher->addPath(m_currentFilePath);
+            }
             QMessageBox::critical(
                 this,
                 tr("Could Not Save Page"),
@@ -2142,6 +2515,10 @@ bool MainWindow::saveCurrentFile()
             return false;
         }
 
+        m_currentMdMtimeMs = QFileInfo(m_currentFilePath).lastModified().toMSecsSinceEpoch();
+        if (m_mdFileWatcher && QFileInfo::exists(m_currentFilePath)) {
+            m_mdFileWatcher->addPath(m_currentFilePath);
+        }
         m_metadataDirty = false;
         m_editor->document()->setModified(false);
         m_vaultIndex->indexSingleFile(m_currentFilePath);
@@ -2163,7 +2540,7 @@ bool MainWindow::createAndOpenNote(const QString& dirPath, const QString& noteTi
         cleanTitle = cleanTitle.trimmed();
     }
 
-    if (dirPath.isEmpty() || !isValidFileName(cleanTitle)) {
+    if (dirPath.isEmpty() || !UiUtils::isValidEntryName(cleanTitle)) {
         return false;
     }
 
@@ -2175,7 +2552,7 @@ bool MainWindow::createAndOpenNote(const QString& dirPath, const QString& noteTi
 
     PageMetadata meta;
     meta.title = cleanTitle;
-    const QString initialContent = PageMetadataIO::serializeDocument(meta, QStringLiteral("\n"));
+    const QString initialContent = PageMetadataIO::serializeDocument(meta, QString{});
 
     QSaveFile file(fullPath);
     if (!file.open(QIODevice::WriteOnly | QIODevice::Text)) {
@@ -2205,7 +2582,7 @@ bool MainWindow::createAndOpenNote(const QString& dirPath, const QString& noteTi
 bool MainWindow::createAndOpenSheet(const QString& dirPath, const QString& sheetFileName)
 {
     const QString cleanName = sheetFileName.trimmed();
-    if (dirPath.isEmpty() || !isValidFileName(cleanName) || !SheetIO::isSheetFile(cleanName)) {
+    if (dirPath.isEmpty() || !UiUtils::isValidEntryName(cleanName) || !SheetIO::isSheetFile(cleanName)) {
         return false;
     }
 
@@ -2244,6 +2621,11 @@ void MainWindow::restoreWindowState()
         restoreGeometry(geometry);
     }
 
+    const QByteArray dockState = settings.value(QString::fromLatin1(kSettingsWindowStateKey)).toByteArray();
+    if (!dockState.isEmpty()) {
+        restoreState(dockState);
+    }
+
     const QByteArray splitterState = settings.value(QString::fromLatin1(kSettingsMainSplitterKey)).toByteArray();
     if (!splitterState.isEmpty()) {
         m_mainSplitter->restoreState(splitterState);
@@ -2268,16 +2650,35 @@ void MainWindow::restoreWindowState()
         m_showMenuBarAction->setChecked(savedShowMenuBar);
     }
     menuBar()->setVisible(savedShowMenuBar);
+
+    const bool savedAutoSave = settings.value(QString::fromLatin1(kSettingsAutoSaveKey), false).toBool();
+    m_autoSaveEnabled = savedAutoSave;
+    {
+        const QSignalBlocker blocker(m_autoSaveAction);
+        m_autoSaveAction->setChecked(savedAutoSave);
+    }
+
+    const NotionTheme::ThemeMode mode = NotionTheme::themeMode();
+    if (m_themeSystemAction && m_themeLightAction && m_themeDarkAction) {
+        const QSignalBlocker b1(m_themeSystemAction);
+        const QSignalBlocker b2(m_themeLightAction);
+        const QSignalBlocker b3(m_themeDarkAction);
+        m_themeSystemAction->setChecked(mode == NotionTheme::ThemeMode::System);
+        m_themeLightAction->setChecked(mode == NotionTheme::ThemeMode::Light);
+        m_themeDarkAction->setChecked(mode == NotionTheme::ThemeMode::Dark);
+    }
 }
 
 void MainWindow::saveWindowState() const
 {
     QSettings settings;
     settings.setValue(QString::fromLatin1(kSettingsGeometryKey), saveGeometry());
+    settings.setValue(QString::fromLatin1(kSettingsWindowStateKey), saveState());
     settings.setValue(QString::fromLatin1(kSettingsMainSplitterKey), m_mainSplitter->saveState());
     settings.setValue(QString::fromLatin1(kSettingsEditorZoomKey), m_editorZoomDelta);
     settings.setValue(QString::fromLatin1(kSettingsFullWidthKey), m_fullWidthPage);
     settings.setValue(QString::fromLatin1(kSettingsShowMenuBarKey), m_showMenuBar);
+    settings.setValue(QString::fromLatin1(kSettingsAutoSaveKey), m_autoSaveEnabled);
     if (!m_currentFilePath.isEmpty()) {
         settings.setValue(QString::fromLatin1(kSettingsLastActiveFileKey), m_currentFilePath);
     }
@@ -2323,6 +2724,7 @@ void MainWindow::updateActionStates()
     m_duplicatePageAction->setEnabled(docOpen);
     m_moveToTrashAction->setEnabled(docOpen && vaultOpen);
     m_exportHtmlAction->setEnabled(markdownActive);
+    m_exportPdfAction->setEnabled(markdownActive);
     m_fullWidthAction->setEnabled(markdownActive);
 
     m_findAction->setEnabled(markdownActive);

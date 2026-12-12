@@ -14,6 +14,7 @@
 #include <QButtonGroup>
 #include <QClipboard>
 #include <QComboBox>
+#include <QCryptographicHash>
 #include <QDateTime>
 #include <QDesktopServices>
 #include <QEvent>
@@ -35,9 +36,11 @@
 #include <QMenu>
 #include <QMessageBox>
 #include <QPushButton>
+#include <QSet>
+#include <QSettings>
 #include <QSignalBlocker>
-#include <QSortFilterProxyModel>
 #include <QStackedWidget>
+#include <QTabBar>
 #include <QTableView>
 #include <QTimer>
 #include <QUndoStack>
@@ -45,13 +48,69 @@
 #include <QVBoxLayout>
 
 #include <algorithm>
+#include <cmath>
 
 namespace {
 constexpr int kExternalReloadDebounceMs = 350;
 constexpr int kTableViewIndex = 0;
 constexpr int kBoardViewIndex = 1;
 constexpr int kGalleryViewIndex = 2;
+
+QString sheetPrefsPrefix(const QString& canonicalFilePath)
+{
+    const QByteArray hash = QCryptographicHash::hash(canonicalFilePath.toUtf8(), QCryptographicHash::Sha256)
+                                .toHex()
+                                .left(16);
+    return QStringLiteral("sheets/%1").arg(QString::fromLatin1(hash));
+}
 } // namespace
+
+// ---------------------------------------------------------------------------
+// SheetProxyModel (pins Row 0 database headers from sort & filter)
+// ---------------------------------------------------------------------------
+
+SheetProxyModel::SheetProxyModel(QObject* parent)
+    : QSortFilterProxyModel(parent)
+{
+}
+
+bool SheetProxyModel::filterAcceptsRow(int sourceRow, const QModelIndex& sourceParent) const
+{
+    if (sourceRow == 0) {
+        return true;
+    }
+    return QSortFilterProxyModel::filterAcceptsRow(sourceRow, sourceParent);
+}
+
+bool SheetProxyModel::lessThan(const QModelIndex& sourceLeft, const QModelIndex& sourceRight) const
+{
+    const int leftRow = sourceLeft.row();
+    const int rightRow = sourceRight.row();
+
+    // Always keep Row 0 pinned at the very top regardless of ascending or descending sort order.
+    if (leftRow == 0 && rightRow != 0) {
+        return sortOrder() == Qt::AscendingOrder;
+    }
+    if (rightRow == 0 && leftRow != 0) {
+        return sortOrder() == Qt::DescendingOrder;
+    }
+
+    const QVariant lVal = sourceLeft.data(sortRole());
+    const QVariant rVal = sourceRight.data(sortRole());
+
+    const bool lIsNum = (lVal.metaType().id() == QMetaType::Double || lVal.metaType().id() == QMetaType::Int
+                         || lVal.metaType().id() == QMetaType::LongLong);
+    const bool rIsNum = (rVal.metaType().id() == QMetaType::Double || rVal.metaType().id() == QMetaType::Int
+                         || rVal.metaType().id() == QMetaType::LongLong);
+    if (lIsNum && rIsNum) {
+        return lVal.toDouble() < rVal.toDouble();
+    }
+    return QSortFilterProxyModel::lessThan(sourceLeft, sourceRight);
+}
+
+// ---------------------------------------------------------------------------
+// SheetWidget
+// ---------------------------------------------------------------------------
 
 SheetWidget::SheetWidget(QWidget* parent)
     : QWidget(parent)
@@ -155,7 +214,7 @@ SheetWidget::SheetWidget(QWidget* parent)
 
     rootLayout->addWidget(m_topBarContainer);
 
-    // Second row (Table mode only): Slim coordinate badge + Formula bar + subtle row/column actions.
+    // Second row (Table mode only): Coordinate badge + Formula bar + row/column actions.
     m_formulaBarContainer = new QFrame(this);
     m_formulaBarContainer->setObjectName(QStringLiteral("NotionFormulaBar"));
     m_formulaBarContainer->setAttribute(Qt::WA_StyledBackground, true);
@@ -175,7 +234,7 @@ SheetWidget::SheetWidget(QWidget* parent)
 
     m_formulaBar = new QLineEdit(m_formulaBarContainer);
     m_formulaBar->setObjectName(QStringLiteral("NotionFormulaInput"));
-    m_formulaBar->setPlaceholderText(tr("Value or formula (e.g., =SUM(C2:C5), [ ], [[Page]])"));
+    m_formulaBar->setPlaceholderText(tr("Value or formula (e.g., =SUM(C2:C5), =IF(C2>10,\"High\",\"Low\"), [ ], [[Page]])"));
     m_formulaBar->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
     connect(m_formulaBar, &QLineEdit::returnPressed, this, &SheetWidget::onFormulaBarReturnPressed);
     formulaLayout->addWidget(m_formulaBar, 1);
@@ -201,14 +260,13 @@ SheetWidget::SheetWidget(QWidget* parent)
 
     rootLayout->addWidget(m_formulaBarContainer);
 
-    // Model, Proxy, Delegate, QTableView, and KanbanView inside an internal QStackedWidget.
     m_model = new SheetModel(this);
     connect(m_model, &SheetModel::modifiedChanged, this, &SheetWidget::modifiedChanged);
     connect(m_model, &QAbstractItemModel::dataChanged, this, &SheetWidget::onModelDataChanged);
     connect(m_model->undoStack(), &QUndoStack::canUndoChanged, this, &SheetWidget::undoAvailabilityChanged);
     connect(m_model->undoStack(), &QUndoStack::canRedoChanged, this, &SheetWidget::undoAvailabilityChanged);
 
-    m_proxyModel = new QSortFilterProxyModel(this);
+    m_proxyModel = new SheetProxyModel(this);
     m_proxyModel->setSourceModel(m_model);
     m_proxyModel->setFilterCaseSensitivity(Qt::CaseInsensitive);
     m_proxyModel->setFilterKeyColumn(-1);
@@ -265,9 +323,18 @@ SheetWidget::SheetWidget(QWidget* parent)
     m_viewStack->setCurrentIndex(kTableViewIndex);
 
     rootLayout->addWidget(m_viewStack, 1);
+
+    // Multi-sheet .xlsx tab bar at bottom (auto-hidden for single-sheet CSV/XLSX)
+    m_sheetTabBar = new QTabBar(this);
+    m_sheetTabBar->setShape(QTabBar::RoundedSouth);
+    m_sheetTabBar->setExpanding(false);
+    m_sheetTabBar->setDrawBase(false);
+    m_sheetTabBar->hide();
+    connect(m_sheetTabBar, &QTabBar::currentChanged, this, &SheetWidget::onSheetTabChanged);
+    rootLayout->addWidget(m_sheetTabBar);
+
     setFocusProxy(m_tableView);
 
-    // Watch active sheet file for external edits (e.g., LibreOffice Calc).
     m_fileWatcher = new QFileSystemWatcher(this);
     connect(m_fileWatcher, &QFileSystemWatcher::fileChanged, this, &SheetWidget::onWatchedFileChanged);
 
@@ -279,10 +346,10 @@ SheetWidget::SheetWidget(QWidget* parent)
     applyNotionStyles();
 }
 
-bool SheetWidget::loadFile(const QString& filePath, QString* errorOut)
+bool SheetWidget::loadFile(const QString& filePath, QString* errorOut, int sheetIndex)
 {
     SheetData loaded;
-    if (!SheetIO::loadSheet(filePath, loaded, errorOut)) {
+    if (!SheetIO::loadSheet(filePath, loaded, errorOut, sheetIndex)) {
         return false;
     }
 
@@ -298,12 +365,13 @@ bool SheetWidget::loadFile(const QString& filePath, QString* errorOut)
     m_kanbanView->setFilterText(QString{});
     m_galleryView->setFilterText(QString{});
 
-    // Reset to original file order on load; user can click any column header to sort.
     m_proxyModel->sort(-1);
     m_tableView->horizontalHeader()->setSortIndicator(-1, Qt::AscendingOrder);
 
     m_model->loadFromSheetData(loaded);
+    syncSheetTabsFromModel();
     refreshGroupByCombo(true);
+    restoreSheetViewPreferences();
     updateWatchedSheetFile(m_filePath);
 
     if (m_proxyModel->rowCount() > 0 && m_proxyModel->columnCount() > 0) {
@@ -323,7 +391,6 @@ bool SheetWidget::saveFile(QString* errorOut)
         return false;
     }
 
-    // Commit any in-progress formula bar edit before writing to disk.
     if (m_formulaBar->hasFocus()) {
         const QModelIndex src = currentSourceIndex();
         if (src.isValid()) {
@@ -331,7 +398,6 @@ bool SheetWidget::saveFile(QString* errorOut)
         }
     }
 
-    // Pause watcher during our own atomic write so we do not trigger a false reload prompt.
     m_externalChangeTimer->stop();
     if (!m_fileWatcher->files().isEmpty()) {
         m_fileWatcher->removePaths(m_fileWatcher->files());
@@ -349,6 +415,19 @@ bool SheetWidget::saveFile(QString* errorOut)
     return ok;
 }
 
+void SheetWidget::updateFilePath(const QString& newPath)
+{
+    if (newPath.isEmpty()) {
+        return;
+    }
+    const QFileInfo info(newPath);
+    m_filePath = info.exists() ? info.canonicalFilePath() : newPath;
+    if (info.exists()) {
+        m_lastKnownMtimeMs = info.lastModified().toMSecsSinceEpoch();
+    }
+    updateWatchedSheetFile(m_filePath);
+}
+
 void SheetWidget::clear()
 {
     m_externalChangeTimer->stop();
@@ -359,6 +438,7 @@ void SheetWidget::clear()
     m_lastKnownMtimeMs = 0;
     setViewMode(ViewMode::Table);
     m_model->clear();
+    syncSheetTabsFromModel();
     {
         const QSignalBlocker formulaBlocker(m_formulaBar);
         m_formulaBar->clear();
@@ -454,6 +534,7 @@ void SheetWidget::setViewMode(ViewMode mode)
         syncFormulaBarFromCurrentCell();
     }
 
+    saveSheetViewPreferences();
     emit activeCellChanged(activeCellSummary());
     emit viewModeChanged(boardActive);
 }
@@ -571,10 +652,14 @@ bool SheetWidget::eventFilter(QObject* watched, QEvent* event)
 
 void SheetWidget::changeEvent(QEvent* event)
 {
-    static const void* inCall = nullptr;
-    if (inCall == this) return;
-    struct Guard { const void*& p; const void* prev; ~Guard() { p = prev; } } guard{inCall, inCall};
-    inCall = this;
+    if (m_inChangeEvent) {
+        return;
+    }
+    m_inChangeEvent = true;
+    struct Guard {
+        bool& f;
+        ~Guard() { f = false; }
+    } guard{m_inChangeEvent};
 
     QWidget::changeEvent(event);
     if (event->type() == QEvent::PaletteChange || event->type() == QEvent::ApplicationPaletteChange) {
@@ -637,7 +722,65 @@ void SheetWidget::onGroupByColumnChanged(int index)
 {
     if (index >= 0) {
         m_kanbanView->setGroupColumn(index);
+        saveSheetViewPreferences();
     }
+}
+
+void SheetWidget::onSheetTabChanged(int index)
+{
+    if (index < 0 || m_filePath.isEmpty() || index == m_model->activeSheetIndex()) {
+        return;
+    }
+
+    if (m_model->isModified()) {
+        const QMessageBox::StandardButton choice = QMessageBox::warning(
+            this,
+            tr("Unsaved Worksheet Changes"),
+            tr("Save changes to \"%1\" before switching worksheet tabs?").arg(m_model->sheetName()),
+            QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel,
+            QMessageBox::Save);
+        if (choice == QMessageBox::Cancel) {
+            const QSignalBlocker blocker(m_sheetTabBar);
+            m_sheetTabBar->setCurrentIndex(m_model->activeSheetIndex());
+            return;
+        }
+        if (choice == QMessageBox::Save) {
+            QString err;
+            if (!saveFile(&err)) {
+                QMessageBox::critical(this, tr("Save Failed"), err);
+                const QSignalBlocker blocker(m_sheetTabBar);
+                m_sheetTabBar->setCurrentIndex(m_model->activeSheetIndex());
+                return;
+            }
+        }
+    }
+
+    QString err;
+    if (!loadFile(m_filePath, &err, index)) {
+        QMessageBox::critical(this, tr("Could Not Switch Sheet"), err);
+        const QSignalBlocker blocker(m_sheetTabBar);
+        m_sheetTabBar->setCurrentIndex(m_model->activeSheetIndex());
+    }
+}
+
+void SheetWidget::syncSheetTabsFromModel()
+{
+    const QSignalBlocker blocker(m_sheetTabBar);
+    while (m_sheetTabBar->count() > 0) {
+        m_sheetTabBar->removeTab(0);
+    }
+
+    const QStringList sheets = m_model->availableSheets();
+    if (sheets.size() <= 1) {
+        m_sheetTabBar->hide();
+        return;
+    }
+
+    for (const QString& name : sheets) {
+        m_sheetTabBar->addTab(name);
+    }
+    m_sheetTabBar->setCurrentIndex(std::clamp(m_model->activeSheetIndex(), 0, static_cast<int>(sheets.size()) - 1));
+    m_sheetTabBar->show();
 }
 
 void SheetWidget::refreshGroupByCombo(bool autoSelectRecommended)
@@ -659,6 +802,41 @@ void SheetWidget::refreshGroupByCombo(bool autoSelectRecommended)
         chosen = std::clamp(chosen, 0, static_cast<int>(names.size()) - 1);
         m_groupByCombo->setCurrentIndex(chosen);
         m_kanbanView->setGroupColumn(chosen);
+    }
+}
+
+void SheetWidget::saveSheetViewPreferences() const
+{
+    if (m_filePath.isEmpty()) {
+        return;
+    }
+    const QString prefix = sheetPrefsPrefix(m_filePath);
+    QSettings settings;
+    settings.setValue(prefix + QStringLiteral("/viewMode"), static_cast<int>(viewMode()));
+    settings.setValue(prefix + QStringLiteral("/groupColumn"), m_kanbanView->groupColumn());
+}
+
+void SheetWidget::restoreSheetViewPreferences()
+{
+    if (m_filePath.isEmpty()) {
+        return;
+    }
+    const QString prefix = sheetPrefsPrefix(m_filePath);
+    QSettings settings;
+    const int savedGroup = settings.value(prefix + QStringLiteral("/groupColumn"), -1).toInt();
+    if (savedGroup >= 0 && savedGroup < m_groupByCombo->count()) {
+        const QSignalBlocker blocker(m_groupByCombo);
+        m_groupByCombo->setCurrentIndex(savedGroup);
+        m_kanbanView->setGroupColumn(savedGroup);
+    }
+
+    const int savedMode = settings.value(prefix + QStringLiteral("/viewMode"), 0).toInt();
+    if (savedMode == static_cast<int>(ViewMode::Board)) {
+        setViewMode(ViewMode::Board);
+    } else if (savedMode == static_cast<int>(ViewMode::Gallery)) {
+        setViewMode(ViewMode::Gallery);
+    } else {
+        setViewMode(ViewMode::Table);
     }
 }
 
@@ -842,7 +1020,6 @@ void SheetWidget::handleExternalFileChange()
         return;
     }
 
-    // Re-register watch in case an external editor (e.g., LibreOffice Calc) replaced the inode via rename.
     updateWatchedSheetFile(m_filePath);
 
     const qint64 diskMtime = info.lastModified().toMSecsSinceEpoch();
@@ -868,13 +1045,12 @@ void SheetWidget::handleExternalFileChange()
 
     if (choice == QMessageBox::Yes) {
         QString err;
-        if (loadFile(m_filePath, &err)) {
+        if (loadFile(m_filePath, &err, m_model->activeSheetIndex())) {
             emit fileReloadedFromDisk(m_filePath);
         } else {
             QMessageBox::critical(this, tr("Reload Failed"), err);
         }
     } else {
-        // Acknowledge this disk version so we do not re-prompt until another external write happens.
         m_lastKnownMtimeMs = diskMtime;
     }
 }
@@ -886,13 +1062,41 @@ void SheetWidget::copySelectionToClipboard()
         return;
     }
 
-    QModelIndexList sourceIndexes;
-    sourceIndexes.reserve(selectedProxy.size());
+    // Export in visual proxy row/column order so sorted/filtered views copy what is visibly selected.
+    int minVisRow = m_proxyModel->rowCount();
+    int maxVisRow = -1;
+    int minVisCol = m_proxyModel->columnCount();
+    int maxVisCol = -1;
     for (const QModelIndex& proxyIdx : selectedProxy) {
-        sourceIndexes.append(m_proxyModel->mapToSource(proxyIdx));
+        if (!proxyIdx.isValid()) {
+            continue;
+        }
+        minVisRow = std::min(minVisRow, proxyIdx.row());
+        maxVisRow = std::max(maxVisRow, proxyIdx.row());
+        minVisCol = std::min(minVisCol, proxyIdx.column());
+        maxVisCol = std::max(maxVisCol, proxyIdx.column());
+    }
+    if (maxVisRow < minVisRow || maxVisCol < minVisCol) {
+        return;
     }
 
-    const QString tsv = m_model->exportSelectionToTsv(sourceIndexes);
+    QStringList lines;
+    lines.reserve(maxVisRow - minVisRow + 1);
+    for (int vr = minVisRow; vr <= maxVisRow; ++vr) {
+        QStringList fields;
+        fields.reserve(maxVisCol - minVisCol + 1);
+        for (int vc = minVisCol; vc <= maxVisCol; ++vc) {
+            const QModelIndex src = m_proxyModel->mapToSource(m_proxyModel->index(vr, vc));
+            QString cell = src.isValid() ? m_model->rawValue(src.row(), src.column()) : QString{};
+            cell.replace(QLatin1Char('\t'), QLatin1Char(' '));
+            cell.replace(QLatin1Char('\n'), QLatin1Char(' '));
+            cell.replace(QLatin1Char('\r'), QString{});
+            fields.append(cell);
+        }
+        lines.append(fields.join(QLatin1Char('\t')));
+    }
+
+    const QString tsv = lines.join(QLatin1Char('\n'));
     if (!tsv.isEmpty()) {
         if (QClipboard* clipboard = QGuiApplication::clipboard()) {
             clipboard->setText(tsv);
@@ -912,11 +1116,53 @@ void SheetWidget::pasteClipboardAtCurrentCell()
         return;
     }
 
-    const QModelIndex src = currentSourceIndex();
-    const int startRow = src.isValid() ? src.row() : 0;
-    const int startCol = src.isValid() ? src.column() : 0;
+    QString normalized = text;
+    normalized.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
+    normalized.replace(QLatin1Char('\r'), QLatin1Char('\n'));
+    if (normalized.endsWith(QLatin1Char('\n'))) {
+        normalized.chop(1);
+    }
+    const QStringList lines = normalized.split(QLatin1Char('\n'));
+    if (lines.isEmpty()) {
+        return;
+    }
 
-    m_model->pasteTsvAt(startRow, startCol, text);
+    const QModelIndex currentProxy = m_tableView->currentIndex();
+    const bool proxyRemapped = !m_filterInput->text().trimmed().isEmpty()
+        || m_tableView->horizontalHeader()->sortIndicatorSection() >= 0;
+
+    if (!proxyRemapped || !currentProxy.isValid()) {
+        const QModelIndex src = currentSourceIndex();
+        m_model->pasteTsvAt(src.isValid() ? src.row() : 0, src.isValid() ? src.column() : 0, text);
+    } else {
+        // Map each paste row through visible proxy rows when sorted/filtered.
+        const int startVisRow = currentProxy.row();
+        const int startVisCol = currentProxy.column();
+        QVector<SheetCellChange> changes;
+        for (qsizetype dr = 0; dr < lines.size(); ++dr) {
+            const int visRow = startVisRow + static_cast<int>(dr);
+            if (visRow >= m_proxyModel->rowCount()) {
+                break;
+            }
+            const QStringList cols = lines.at(dr).split(QLatin1Char('\t'));
+            for (qsizetype dc = 0; dc < cols.size(); ++dc) {
+                const int visCol = startVisCol + static_cast<int>(dc);
+                if (visCol >= m_proxyModel->columnCount()) {
+                    break;
+                }
+                const QModelIndex src = m_proxyModel->mapToSource(m_proxyModel->index(visRow, visCol));
+                if (src.isValid()) {
+                    changes.append(SheetCellChange{
+                        src.row(),
+                        src.column(),
+                        m_model->rawValue(src.row(), src.column()),
+                        cols.at(dc)});
+                }
+            }
+        }
+        m_model->setCellsBatch(std::move(changes), tr("Paste Cells"));
+    }
+
     syncFormulaBarFromCurrentCell();
     emit activeCellChanged(activeCellSummary());
 }
@@ -1044,6 +1290,20 @@ void SheetWidget::applyNotionStyles()
                                             np.border.name(),
                                             np.activeBg.name(),
                                             np.textSecondary.name()));
+    }
+
+    if (m_sheetTabBar) {
+        m_sheetTabBar->setStyleSheet(QStringLiteral(
+            "QTabBar { background-color: %1; border-top: 1px solid %2; }"
+            "QTabBar::tab { background: transparent; color: %3; padding: 5px 14px; border: none; border-right: 1px solid %2; }"
+            "QTabBar::tab:selected { background-color: %4; color: %5; font-weight: 600; }"
+            "QTabBar::tab:hover:!selected { background-color: %6; }")
+                                         .arg(np.sidebarBg.name(),
+                                              np.border.name(),
+                                              np.textSecondary.name(),
+                                              np.canvasBg.name(),
+                                              np.textPrimary.name(),
+                                              np.subtleBg.name()));
     }
 
     if (m_tableModeButton) {

@@ -6,6 +6,8 @@
 #include <QString>
 #include <QWidget>
 
+#include <functional>
+
 class QEvent;
 class QFileSystemModel;
 class QLabel;
@@ -27,6 +29,7 @@ public:
     explicit VaultSidebar(QWidget* parent = nullptr);
 
     void setVaultIndex(VaultIndex* index);
+    void setBeforeModifyPathCheck(std::function<bool(const QString& targetPath)> check);
 
     [[nodiscard]] QString vaultPath() const noexcept;
     [[nodiscard]] bool hasOpenVault() const noexcept;
@@ -52,7 +55,7 @@ signals:
     void openTrashRequested();
     void vaultChanged(const QString& vaultPath);
     void fileRenamed(const QString& oldPath, const QString& newPath);
-    void fileMovedToTrash(const QString& oldPath);
+    void fileMovedToTrash(const QString& oldPath, bool wasDirectory);
     void favoriteToggledOnDisk(const QString& filePath, bool isFavorite);
 
 protected:
@@ -65,18 +68,21 @@ private slots:
     void onCustomContextMenuRequested(const QPoint& pos);
 
 private:
-    [[nodiscard]] static bool isValidEntryName(const QString& name);
     [[nodiscard]] QModelIndex mapToSource(const QModelIndex& proxyIndex) const;
     [[nodiscard]] QModelIndex mapFromSource(const QModelIndex& sourceIndex) const;
     void emitIfSupportedFile(const QModelIndex& proxyIndex);
     void renamePath(const QString& targetPath);
     void duplicateFile(const QString& filePath);
-    void moveFileToTrash(const QString& filePath);
+    void movePathToTrash(const QString& targetPath);
+    void handleDroppedUrls(const QList<QUrl>& urls, const QModelIndex& dropTargetProxyIndex);
     void toggleFavoriteForFile(const QString& filePath);
+    void saveExpandedDirs() const;
+    void restoreExpandedDirs();
     void applyNotionStyles();
 
     VaultIndex* m_vaultIndex{nullptr};
     QHash<QString, VaultIndex::PageSummary> m_pageMetaCache;
+    std::function<bool(const QString&)> m_beforeModifyCheck;
 
     QLabel* m_workspaceBadge{nullptr};
     QLabel* m_vaultTitleLabel{nullptr};
@@ -104,4 +110,7 @@ private:
 
     QPushButton* m_trashButton{nullptr};
     QString m_vaultPath;
+    bool m_restoringExpansion{false};
+    bool m_inChangeEvent{false};
+    bool m_inApplyStyles{false};
 };

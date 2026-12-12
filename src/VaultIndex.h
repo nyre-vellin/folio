@@ -62,10 +62,12 @@ public:
 
     void indexSingleFile(const QString& absFilePath);
     void removeSingleFile(const QString& absFilePath);
+    void removeDirectoryPrefix(const QString& absDirPath);
     void scheduleIncrementalRescan();
 
     [[nodiscard]] QVector<SearchResult> search(const QString& query, int limit = 30) const;
     [[nodiscard]] QVector<PageSummary> favoriteNotes() const;
+    [[nodiscard]] QVector<PageSummary> allPages() const;
     [[nodiscard]] QHash<QString, PageSummary> pageSummariesByAbsPath() const;
     [[nodiscard]] bool hasExactTitleMatch(const QString& title) const;
     [[nodiscard]] QString resolveWikilinkTarget(const QString& targetTitle) const;
@@ -95,6 +97,7 @@ private:
                           const QString& content);
     bool deleteRelPathLocked(const QString& relPath);
     void updateWatchedPaths(const QStringList& directories, const QStringList& files);
+    [[nodiscard]] QString relativePathForInputLocked(const QString& absPath) const;
     [[nodiscard]] static QString buildFtsQuery(const QString& rawQuery);
     [[nodiscard]] static QString escapeLikePattern(const QString& input);
     [[nodiscard]] static QString normalizeTargetTitle(const QString& rawTarget);

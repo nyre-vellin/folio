@@ -1,5 +1,8 @@
 #include "FindReplaceBar.h"
 
+#include "NotionTheme.h"
+#include "UiUtils.h"
+
 #include <QColor>
 #include <QEvent>
 #include <QHBoxLayout>
@@ -10,6 +13,7 @@
 #include <QPalette>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QRegularExpression>
 #include <QSignalBlocker>
 #include <QTextCharFormat>
 #include <QTextCursor>
@@ -17,22 +21,6 @@
 #include <QTextEdit>
 #include <QToolButton>
 #include <QVBoxLayout>
-
-#include <algorithm>
-
-namespace {
-
-QColor blendColor(const QColor& a, const QColor& b, qreal t)
-{
-    const qreal clamped = std::clamp(t, 0.0, 1.0);
-    return QColor::fromRgbF(
-        a.redF() * (1.0 - clamped) + b.redF() * clamped,
-        a.greenF() * (1.0 - clamped) + b.greenF() * clamped,
-        a.blueF() * (1.0 - clamped) + b.blueF() * clamped,
-        1.0);
-}
-
-} // namespace
 
 FindReplaceBar::FindReplaceBar(QPlainTextEdit* editor, QWidget* parent)
     : QWidget(parent)
@@ -42,10 +30,10 @@ FindReplaceBar::FindReplaceBar(QPlainTextEdit* editor, QWidget* parent)
     rootLayout->setContentsMargins(8, 6, 8, 6);
     rootLayout->setSpacing(4);
 
-    // Row 1: Find input + match count + Case Sensitive + Prev/Next + Close.
+    // Row 1: Find input + match count + Case/WholeWord/Regex + Prev/Next + Close.
     auto* findRowLayout = new QHBoxLayout();
     findRowLayout->setContentsMargins(0, 0, 0, 0);
-    findRowLayout->setSpacing(6);
+    findRowLayout->setSpacing(5);
 
     auto* findLabel = new QLabel(tr("Find:"), this);
     findLabel->setFixedWidth(56);
@@ -59,7 +47,7 @@ FindReplaceBar::FindReplaceBar(QPlainTextEdit* editor, QWidget* parent)
     findRowLayout->addWidget(m_findInput, 1);
 
     m_matchCountLabel = new QLabel(this);
-    m_matchCountLabel->setMinimumWidth(78);
+    m_matchCountLabel->setMinimumWidth(84);
     m_matchCountLabel->setAlignment(Qt::AlignCenter);
     findRowLayout->addWidget(m_matchCountLabel);
 
@@ -69,6 +57,20 @@ FindReplaceBar::FindReplaceBar(QPlainTextEdit* editor, QWidget* parent)
     m_caseButton->setToolTip(tr("Match Case"));
     connect(m_caseButton, &QToolButton::toggled, this, &FindReplaceBar::onSearchTextChanged);
     findRowLayout->addWidget(m_caseButton);
+
+    m_wholeWordButton = new QToolButton(this);
+    m_wholeWordButton->setText(QStringLiteral("W"));
+    m_wholeWordButton->setCheckable(true);
+    m_wholeWordButton->setToolTip(tr("Match Whole Word"));
+    connect(m_wholeWordButton, &QToolButton::toggled, this, &FindReplaceBar::onSearchTextChanged);
+    findRowLayout->addWidget(m_wholeWordButton);
+
+    m_regexButton = new QToolButton(this);
+    m_regexButton->setText(QStringLiteral(".*"));
+    m_regexButton->setCheckable(true);
+    m_regexButton->setToolTip(tr("Use Regular Expression"));
+    connect(m_regexButton, &QToolButton::toggled, this, &FindReplaceBar::onSearchTextChanged);
+    findRowLayout->addWidget(m_regexButton);
 
     m_prevButton = new QPushButton(tr("Prev"), this);
     m_prevButton->setToolTip(tr("Find Previous (Shift+Enter)"));
@@ -89,7 +91,7 @@ FindReplaceBar::FindReplaceBar(QPlainTextEdit* editor, QWidget* parent)
 
     rootLayout->addLayout(findRowLayout);
 
-    // Row 2: Replace input + Replace / Replace All buttons (hidden in Find-only mode).
+    // Row 2: Replace input + Replace / Replace All buttons
     m_replaceRow = new QWidget(this);
     auto* replaceRowLayout = new QHBoxLayout(m_replaceRow);
     replaceRowLayout->setContentsMargins(0, 0, 0, 0);
@@ -179,9 +181,22 @@ void FindReplaceBar::replaceCurrent()
     }
 
     QTextCursor cursor = m_editor->textCursor();
-    if (cursor.hasSelection() && cursor.selectedText().compare(query, caseSensitivity()) == 0) {
-        cursor.insertText(m_replaceInput->text());
-        m_editor->setTextCursor(cursor);
+    if (cursor.hasSelection()) {
+        bool matchesCurrent = false;
+        if (m_regexButton->isChecked()) {
+            const QRegularExpression re = buildSearchRegex();
+            if (re.isValid()) {
+                const QRegularExpressionMatch m = re.match(cursor.selectedText());
+                matchesCurrent = m.hasMatch() && m.capturedLength(0) == cursor.selectedText().size();
+            }
+        } else {
+            matchesCurrent = (cursor.selectedText().compare(query, caseSensitivity()) == 0);
+        }
+
+        if (matchesCurrent) {
+            cursor.insertText(m_replaceInput->text());
+            m_editor->setTextCursor(cursor);
+        }
     }
 
     findNext();
@@ -200,11 +215,17 @@ void FindReplaceBar::replaceAll()
     }
 
     const QString replacement = m_replaceInput->text();
-    QTextDocument::FindFlags flags;
-    if (m_caseButton->isChecked()) {
-        flags |= QTextDocument::FindCaseSensitively;
+    const bool useRegex = m_regexButton->isChecked();
+    QRegularExpression regex;
+    if (useRegex) {
+        regex = buildSearchRegex();
+        if (!regex.isValid()) {
+            m_matchCountLabel->setText(tr("Invalid regex"));
+            return;
+        }
     }
 
+    const QTextDocument::FindFlags flags = buildFindFlags(false);
     QTextDocument* doc = m_editor->document();
     QTextCursor editCursor(doc);
     editCursor.beginEditBlock();
@@ -214,9 +235,17 @@ void FindReplaceBar::replaceAll()
 
     int count = 0;
     while (true) {
-        searchCursor = doc->find(query, searchCursor, flags);
+        searchCursor = useRegex
+            ? doc->find(regex, searchCursor, flags)
+            : doc->find(query, searchCursor, flags);
         if (searchCursor.isNull()) {
             break;
+        }
+        if (searchCursor.selectionStart() == searchCursor.selectionEnd()) {
+            if (!searchCursor.movePosition(QTextCursor::NextCharacter)) {
+                break;
+            }
+            continue;
         }
         editCursor.setPosition(searchCursor.selectionStart());
         editCursor.setPosition(searchCursor.selectionEnd(), QTextCursor::KeepAnchor);
@@ -271,7 +300,6 @@ void FindReplaceBar::onSearchTextChanged()
     }
     updateHighlightsAndCounter();
     if (!m_findInput->text().isEmpty() && m_editor) {
-        // Move to nearest match starting from current selection start without jumping unnecessarily.
         QTextCursor cursor = m_editor->textCursor();
         cursor.setPosition(cursor.selectionStart());
         m_editor->setTextCursor(cursor);
@@ -281,7 +309,6 @@ void FindReplaceBar::onSearchTextChanged()
 
 void FindReplaceBar::onEditorTextChanged()
 {
-    // Zero idle overhead while Find bar is hidden.
     if (!isVisible()) {
         return;
     }
@@ -301,16 +328,20 @@ void FindReplaceBar::updateHighlightsAndCounter()
         return;
     }
 
-    QTextDocument::FindFlags flags;
-    if (m_caseButton->isChecked()) {
-        flags |= QTextDocument::FindCaseSensitively;
+    const bool useRegex = m_regexButton->isChecked();
+    QRegularExpression regex;
+    if (useRegex) {
+        regex = buildSearchRegex();
+        if (!regex.isValid()) {
+            clearHighlights();
+            m_matchCountLabel->setText(tr("Invalid regex"));
+            return;
+        }
     }
 
-    const QPalette pal = m_editor->palette();
-    const QColor base = pal.color(QPalette::Base);
-    const QColor highlight = pal.color(QPalette::Highlight);
-    const bool dark = base.lightnessF() < 0.5;
-    const QColor matchBg = blendColor(highlight, base, dark ? 0.55 : 0.72);
+    const QTextDocument::FindFlags flags = buildFindFlags(false);
+    const NotionPalette np = NotionTheme::paletteFor(m_editor->palette());
+    const QColor matchBg = UiUtils::blendColor(np.accent, np.canvasBg, np.isDark ? 0.58 : 0.75);
 
     QTextCharFormat matchFmt;
     matchFmt.setBackground(matchBg);
@@ -325,9 +356,17 @@ void FindReplaceBar::updateHighlightsAndCounter()
     int activeIndex = 0;
 
     while (true) {
-        cursor = doc->find(query, cursor, flags);
+        cursor = useRegex
+            ? doc->find(regex, cursor, flags)
+            : doc->find(query, cursor, flags);
         if (cursor.isNull()) {
             break;
+        }
+        if (cursor.selectionStart() == cursor.selectionEnd()) {
+            if (!cursor.movePosition(QTextCursor::NextCharacter)) {
+                break;
+            }
+            continue;
         }
         ++totalMatches;
         if (cursor.selectionStart() == activeSelStart) {
@@ -369,6 +408,36 @@ bool FindReplaceBar::findMatch(bool backward)
         return false;
     }
 
+    const bool useRegex = m_regexButton->isChecked();
+    QRegularExpression regex;
+    if (useRegex) {
+        regex = buildSearchRegex();
+        if (!regex.isValid()) {
+            m_matchCountLabel->setText(tr("Invalid regex"));
+            return false;
+        }
+    }
+
+    const QTextDocument::FindFlags flags = buildFindFlags(backward);
+    bool found = useRegex
+        ? m_editor->find(regex, flags)
+        : m_editor->find(query, flags);
+
+    if (!found) {
+        QTextCursor wrapCursor = m_editor->textCursor();
+        wrapCursor.movePosition(backward ? QTextCursor::End : QTextCursor::Start);
+        m_editor->setTextCursor(wrapCursor);
+        found = useRegex
+            ? m_editor->find(regex, flags)
+            : m_editor->find(query, flags);
+    }
+
+    updateHighlightsAndCounter();
+    return found;
+}
+
+QTextDocument::FindFlags FindReplaceBar::buildFindFlags(bool backward) const
+{
     QTextDocument::FindFlags flags;
     if (backward) {
         flags |= QTextDocument::FindBackward;
@@ -376,18 +445,23 @@ bool FindReplaceBar::findMatch(bool backward)
     if (m_caseButton->isChecked()) {
         flags |= QTextDocument::FindCaseSensitively;
     }
-
-    bool found = m_editor->find(query, flags);
-    if (!found) {
-        // Wrap around document cleanly.
-        QTextCursor wrapCursor = m_editor->textCursor();
-        wrapCursor.movePosition(backward ? QTextCursor::End : QTextCursor::Start);
-        m_editor->setTextCursor(wrapCursor);
-        found = m_editor->find(query, flags);
+    if (!m_regexButton->isChecked() && m_wholeWordButton->isChecked()) {
+        flags |= QTextDocument::FindWholeWords;
     }
+    return flags;
+}
 
-    updateHighlightsAndCounter();
-    return found;
+QRegularExpression FindReplaceBar::buildSearchRegex() const
+{
+    QString pattern = m_findInput->text();
+    if (m_wholeWordButton->isChecked()) {
+        pattern = QStringLiteral("\\b(?:%1)\\b").arg(pattern);
+    }
+    QRegularExpression::PatternOptions opts = QRegularExpression::NoPatternOption;
+    if (!m_caseButton->isChecked()) {
+        opts |= QRegularExpression::CaseInsensitiveOption;
+    }
+    return QRegularExpression(pattern, opts);
 }
 
 Qt::CaseSensitivity FindReplaceBar::caseSensitivity() const

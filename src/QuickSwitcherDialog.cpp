@@ -3,6 +3,7 @@
 #include "NotionIcons.h"
 #include "NotionTheme.h"
 #include "SheetIO.h"
+#include "UiUtils.h"
 #include "VaultIndex.h"
 
 #include <QAbstractItemView>
@@ -388,8 +389,5 @@ void QuickSwitcherDialog::onItemClicked(QListWidgetItem* item)
 
 bool QuickSwitcherDialog::isValidNewNoteTitle(const QString& title)
 {
-    if (title.isEmpty() || title == QStringLiteral(".") || title == QStringLiteral("..")) {
-        return false;
-    }
-    return !title.contains(QLatin1Char('/')) && !title.contains(QLatin1Char('\\'));
+    return UiUtils::isValidEntryName(title);
 }

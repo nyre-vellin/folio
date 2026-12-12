@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.22)
 
 project(folio
-    VERSION 0.6.0
+    VERSION 0.7.0
     DESCRIPTION "Offline-first Notion-style C++20 and Qt 6 personal knowledge management desktop app"
     LANGUAGES C CXX
 )
@@ -18,6 +18,12 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 find_package(Qt6 6.2 REQUIRED COMPONENTS Widgets Concurrent)
 find_package(SQLite3 REQUIRED)
+
+if(TARGET SQLite3::SQLite3)
+    set(FOLIO_SQLITE_TARGET SQLite3::SQLite3)
+else()
+    set(FOLIO_SQLITE_TARGET SQLite::SQLite3)
+endif()
 
 include(CheckIPOSupported)
 include(FetchContent)
@@ -93,8 +99,9 @@ endif()
 # ---------------------------------------------------------------------------
 # Folio Desktop Application Target
 # ---------------------------------------------------------------------------
-add_executable(folio
-    src/main.cpp
+add_library(folio_core STATIC
+    src/UiUtils.h
+    src/UiUtils.cpp
     src/NotionTheme.h
     src/NotionTheme.cpp
     src/NotionIcons.h
@@ -109,6 +116,8 @@ add_executable(folio
     src/PageHeaderWidget.cpp
     src/SlashCommandMenu.h
     src/SlashCommandMenu.cpp
+    src/WikilinkMenu.h
+    src/WikilinkMenu.cpp
     src/TrashDialog.h
     src/TrashDialog.cpp
     src/MarkdownHighlighter.h
@@ -135,26 +144,32 @@ add_executable(folio
     src/SheetModel.cpp
     src/SheetCellDelegate.h
     src/SheetCellDelegate.cpp
+    src/CardDetailDialog.h
+    src/CardDetailDialog.cpp
     src/KanbanView.h
     src/KanbanView.cpp
     src/GalleryView.h
     src/GalleryView.cpp
     src/SheetWidget.h
     src/SheetWidget.cpp
-    resources/resources.qrc
 )
 
-target_link_libraries(folio
-    PRIVATE
+target_include_directories(folio_core
+    PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+
+target_link_libraries(folio_core
+    PUBLIC
         Qt6::Widgets
         Qt6::Concurrent
-        SQLite::SQLite3
+        ${FOLIO_SQLITE_TARGET}
         ${FOLIO_MD4C_TARGET}
         ${FOLIO_OPENXLSX_TARGET}
 )
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    target_compile_options(folio PRIVATE
+    target_compile_options(folio_core PUBLIC
         -Wall
         -Wextra
         -Wpedantic
@@ -162,10 +177,41 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     )
 endif()
 
+add_executable(folio
+    src/main.cpp
+    resources/resources.qrc
+)
+
+target_link_libraries(folio
+    PRIVATE
+        folio_core
+)
+
 check_ipo_supported(RESULT FOLIO_IPO_SUPPORTED OUTPUT FOLIO_IPO_ERROR)
 if(FOLIO_IPO_SUPPORTED)
     set_property(TARGET folio PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
     message(STATUS "LTO (IPO) enabled for Release builds")
+endif()
+
+include(CTest)
+if(BUILD_TESTING)
+    find_package(Qt6 6.2 QUIET COMPONENTS Test)
+    if(Qt6Test_FOUND)
+        function(folio_add_test test_name test_src)
+            add_executable(${test_name} ${test_src})
+            target_link_libraries(${test_name} PRIVATE folio_core Qt6::Test)
+            add_test(NAME ${test_name} COMMAND ${test_name})
+            set_tests_properties(${test_name} PROPERTIES
+                ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+            )
+        endfunction()
+
+        folio_add_test(test_formula_and_sheet tests/test_formula_and_sheet.cpp)
+        folio_add_test(test_metadata_and_io tests/test_metadata_and_io.cpp)
+        folio_add_test(test_vault_and_markdown tests/test_vault_and_markdown.cpp)
+    else()
+        message(STATUS "Qt6::Test not found; skipping unit tests")
+    endif()
 endif()
 
 # ---------------------------------------------------------------------------

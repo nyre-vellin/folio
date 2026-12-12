@@ -7,6 +7,7 @@
 #include <QAbstractTableModel>
 #include <QModelIndexList>
 #include <QString>
+#include <QStringList>
 #include <QUndoStack>
 #include <QVariant>
 #include <QVector>
@@ -38,13 +39,17 @@ public:
     [[nodiscard]] int rowCount(const QModelIndex& parent = QModelIndex()) const override;
     [[nodiscard]] int columnCount(const QModelIndex& parent = QModelIndex()) const override;
     [[nodiscard]] QVariant data(const QModelIndex& index, int role = Qt::DisplayRole) const override;
-    [[nodiscard]] bool setData(const QModelIndex& index, const QVariant& value, int role = Qt::EditRole) override;
+    bool setData(const QModelIndex& index, const QVariant& value, int role = Qt::EditRole) override;
     [[nodiscard]] QVariant headerData(int section, Qt::Orientation orientation, int role = Qt::DisplayRole) const override;
     [[nodiscard]] Qt::ItemFlags flags(const QModelIndex& index) const override;
 
     void loadFromSheetData(const SheetData& data);
     [[nodiscard]] SheetData toSheetData() const;
     void clear();
+
+    [[nodiscard]] QString sheetName() const noexcept;
+    [[nodiscard]] QStringList availableSheets() const noexcept;
+    [[nodiscard]] int activeSheetIndex() const noexcept;
 
     [[nodiscard]] QString rawValue(int row, int col) const;
     [[nodiscard]] FormulaEvaluator::EvalResult evaluatedValue(int row, int col) const;
@@ -56,6 +61,8 @@ public:
     [[nodiscard]] bool isModified() const noexcept;
     void setModified(bool modified);
     void markClean();
+
+    void setCellsBatch(QVector<SheetCellChange> changes, const QString& undoText = QStringLiteral("Edit Item"));
 
     void appendRow();
     void appendRowWithValues(const QVector<QString>& values, const QString& undoText = QStringLiteral("Add Row"));
@@ -103,5 +110,7 @@ private:
     QVector<QVector<FormulaEvaluator::EvalResult>> m_evaluatedCells;
     int m_colCount{0};
     QString m_sheetName{QStringLiteral("Sheet1")};
+    QStringList m_availableSheets;
+    int m_activeSheetIndex{0};
     bool m_modified{false};
 };

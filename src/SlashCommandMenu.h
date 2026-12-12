@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QFrame>
+#include <QMetaType>
 #include <QPoint>
 #include <QString>
 #include <QVector>
@@ -19,6 +20,7 @@ struct SlashCommandItem {
     QString insertText;
     int cursorBackOffset{0};
 };
+Q_DECLARE_METATYPE(SlashCommandItem)
 
 class SlashCommandMenu final : public QFrame
 {
@@ -51,4 +53,5 @@ private:
     QListWidget* m_listWidget{nullptr};
     QVector<SlashCommandItem> m_allCommands;
     QVector<SlashCommandItem> m_filteredCommands;
+    bool m_inChangeEvent{false};
 };

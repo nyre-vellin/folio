@@ -1,5 +1,6 @@
 #include "SheetCellDelegate.h"
 
+#include "NotionTheme.h"
 #include "SheetModel.h"
 
 #include <QAbstractItemModel>
@@ -15,19 +16,7 @@
 #include <QStyle>
 #include <QStyleOptionButton>
 
-#include <algorithm>
-
 namespace {
-
-QColor blendColor(const QColor& a, const QColor& b, qreal t)
-{
-    const qreal clamped = std::clamp(t, 0.0, 1.0);
-    return QColor::fromRgbF(
-        a.redF() * (1.0 - clamped) + b.redF() * clamped,
-        a.greenF() * (1.0 - clamped) + b.greenF() * clamped,
-        a.blueF() * (1.0 - clamped) + b.blueF() * clamped,
-        1.0);
-}
 
 QRect checkboxRectForOption(const QStyleOptionViewItem& option)
 {
@@ -52,6 +41,8 @@ void SheetCellDelegate::paint(QPainter* painter,
                               const QStyleOptionViewItem& option,
                               const QModelIndex& index) const
 {
+    const NotionPalette np = NotionTheme::paletteFor(option.palette);
+
     const bool isCheckbox = index.data(SheetModel::IsCheckboxRole).toBool();
     if (isCheckbox) {
         QStyleOptionViewItem opt = option;
@@ -85,23 +76,13 @@ void SheetCellDelegate::paint(QPainter* painter,
         painter->save();
         QApplication::style()->drawControl(QStyle::CE_ItemViewItem, &opt, painter, opt.widget);
 
-        const bool selected = opt.state.testFlag(QStyle::State_Selected);
-        const bool darkMode = opt.palette.color(QPalette::Base).lightnessF() < 0.5;
-        QColor linkColor = opt.palette.color(QPalette::Link);
-        if (!linkColor.isValid()) {
-            linkColor = opt.palette.color(QPalette::Highlight);
-        }
-        if (darkMode && linkColor.lightnessF() < 0.58) {
-            linkColor = blendColor(linkColor, QColor(255, 255, 255), 0.35);
-        }
-
         QFont linkFont = opt.font;
         linkFont.setUnderline(true);
         const QFontMetrics metrics(linkFont);
         const QRect textRect = opt.rect.adjusted(6, 0, -6, 0);
 
         painter->setFont(linkFont);
-        painter->setPen(selected ? opt.palette.color(QPalette::HighlightedText) : linkColor);
+        painter->setPen(np.accent);
         painter->drawText(
             textRect,
             Qt::AlignLeft | Qt::AlignVCenter,
@@ -114,10 +95,7 @@ void SheetCellDelegate::paint(QPainter* painter,
         QStyleOptionViewItem opt = option;
         initStyleOption(&opt, index);
         if (!opt.state.testFlag(QStyle::State_Selected)) {
-            const bool darkMode = opt.palette.color(QPalette::Base).lightnessF() < 0.5;
-            opt.palette.setColor(
-                QPalette::Text,
-                darkMode ? QColor(248, 113, 113) : QColor(185, 28, 28));
+            opt.palette.setColor(QPalette::Text, np.danger);
         }
         opt.font.setBold(true);
         QStyledItemDelegate::paint(painter, opt, index);

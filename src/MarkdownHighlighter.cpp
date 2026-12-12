@@ -1,10 +1,16 @@
 #include "MarkdownHighlighter.h"
 
 #include "NotionTheme.h"
-#include "SlashCommandMenu.h"
+#include "SheetIO.h"
+#include "UiUtils.h"
 
+#include <QAction>
 #include <QColor>
+#include <QDateTime>
+#include <QDir>
 #include <QEvent>
+#include <QFile>
+#include <QFileInfo>
 #include <QFocusEvent>
 #include <QFont>
 #include <QFontDatabase>
@@ -12,7 +18,10 @@
 #include <QFrame>
 #include <QGuiApplication>
 #include <QHBoxLayout>
+#include <QImage>
 #include <QKeyEvent>
+#include <QMenu>
+#include <QMimeData>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPaintEvent>
@@ -26,6 +35,7 @@
 #include <QTextOption>
 #include <QTimer>
 #include <QToolButton>
+#include <QUrl>
 #include <QWidget>
 
 #include <algorithm>
@@ -33,16 +43,6 @@
 #include <vector>
 
 namespace {
-
-QColor blendColor(const QColor& a, const QColor& b, qreal t)
-{
-    const qreal clamped = std::clamp(t, 0.0, 1.0);
-    return QColor::fromRgbF(
-        a.redF() * (1.0 - clamped) + b.redF() * clamped,
-        a.greenF() * (1.0 - clamped) + b.greenF() * clamped,
-        a.blueF() * (1.0 - clamped) + b.blueF() * clamped,
-        1.0);
-}
 
 bool overlapsRange(const std::vector<std::pair<int, int>>& ranges, int start, int end)
 {
@@ -60,7 +60,17 @@ bool isFenceLine(const QString& text)
     return fenceRe.match(text).hasMatch();
 }
 
-// Left Notion-style '+' block gutter painted cleanly without extra child widgets per line.
+bool isImageExtension(const QString& fileName)
+{
+    const QString ext = QFileInfo(fileName).suffix().toLower();
+    return ext == QStringLiteral("png")
+        || ext == QStringLiteral("jpg")
+        || ext == QStringLiteral("jpeg")
+        || ext == QStringLiteral("webp")
+        || ext == QStringLiteral("gif")
+        || ext == QStringLiteral("bmp");
+}
+
 class BlockGutterWidget final : public QWidget
 {
 public:
@@ -70,6 +80,10 @@ public:
     {
         setMouseTracking(true);
         setCursor(Qt::PointingHandCursor);
+        setContextMenuPolicy(Qt::CustomContextMenu);
+        connect(this, &QWidget::customContextMenuRequested, this, [this](const QPoint& pos) {
+            m_editor->handleGutterContextMenu(pos, mapToGlobal(pos));
+        });
     }
 
 protected:
@@ -81,7 +95,7 @@ protected:
     void mousePressEvent(QMouseEvent* event) override
     {
         if (event->button() == Qt::LeftButton) {
-            m_editor->handleGutterClick(event->position().toPoint());
+            m_editor->handleGutterClick(event->position().toPoint(), event->modifiers());
             event->accept();
             return;
         }
@@ -140,13 +154,13 @@ void MarkdownHighlighter::rebuildFormats(const QPalette& palette)
 {
     const NotionPalette np = NotionTheme::paletteFor(palette);
 
-    const QColor mutedSyntax = blendColor(np.textPrimary, np.canvasBg, np.isDark ? 0.64 : 0.68);
+    const QColor mutedSyntax = UiUtils::blendColor(np.textPrimary, np.canvasBg, np.isDark ? 0.64 : 0.68);
     const QColor mutedQuote = np.textSecondary;
     const QColor inlineCodeInk = np.isDark ? QColor(QStringLiteral("#FF7B72")) : QColor(QStringLiteral("#EB5757"));
     const QColor codeBg = np.subtleBg;
     const QColor codeBlockBg = np.isDark ? QColor(QStringLiteral("#232323")) : QColor(QStringLiteral("#F7F6F3"));
     const QColor linkAccent = np.accent;
-    const QColor mutedAccent = blendColor(linkAccent, np.canvasBg, np.isDark ? 0.35 : 0.38);
+    const QColor mutedAccent = UiUtils::blendColor(linkAccent, np.canvasBg, np.isDark ? 0.35 : 0.38);
 
     const QFont docFont = document() ? document()->defaultFont() : QFont(NotionTheme::preferredProseFontFamily(), 11);
     const qreal basePt = docFont.pointSizeF() > 0.0 ? docFont.pointSizeF() : 11.5;
@@ -157,7 +171,6 @@ void MarkdownHighlighter::rebuildFormats(const QPalette& palette)
     m_syntaxFormat = QTextCharFormat{};
     m_syntaxFormat.setForeground(mutedSyntax);
 
-    // Authentic Notion heading scale: bold warm ink (never loud blue) with clear visual hierarchy.
     constexpr std::array<qreal, 6> headingDeltas = {9.5, 5.5, 2.5, 1.0, 0.5, 0.0};
     for (std::size_t i = 0; i < m_headingFormats.size(); ++i) {
         QTextCharFormat fmt;
@@ -253,18 +266,25 @@ void MarkdownHighlighter::highlightBlock(const QString& text)
 
     if (const QRegularExpressionMatch fenceOpen = m_fenceOpenRegex.match(text); fenceOpen.hasMatch()) {
         const QString marker = fenceOpen.captured(1);
-        const int markerStart = static_cast<int>(fenceOpen.capturedStart(1));
-        const int markerLen = static_cast<int>(fenceOpen.capturedLength(1));
-        setFormat(0, markerStart + markerLen, m_syntaxFormat);
+        const QString infoStr = fenceOpen.captured(2);
+        const bool isBacktick = marker.startsWith(QLatin1Char('`'));
 
-        const int infoStart = static_cast<int>(fenceOpen.capturedStart(2));
-        const int infoLen = static_cast<int>(fenceOpen.capturedLength(2));
-        if (infoLen > 0) {
-            setFormat(infoStart, infoLen, m_codeFenceLangFormat);
+        // CommonMark: backtick fence info strings cannot contain backticks (prevents inline ```code``` from opening a block).
+        const bool closesInline = isBacktick && infoStr.contains(QLatin1Char('`'));
+        if (!closesInline) {
+            const int markerStart = static_cast<int>(fenceOpen.capturedStart(1));
+            const int markerLen = static_cast<int>(fenceOpen.capturedLength(1));
+            setFormat(0, markerStart + markerLen, m_syntaxFormat);
+
+            const int infoStart = static_cast<int>(fenceOpen.capturedStart(2));
+            const int infoLen = static_cast<int>(fenceOpen.capturedLength(2));
+            if (infoLen > 0) {
+                setFormat(infoStart, infoLen, m_codeFenceLangFormat);
+            }
+
+            setCurrentBlockState(isBacktick ? FencedBacktick : FencedTilde);
+            return;
         }
-
-        setCurrentBlockState(marker.startsWith(QLatin1Char('`')) ? FencedBacktick : FencedTilde);
-        return;
     }
 
     setCurrentBlockState(Normal);
@@ -298,7 +318,7 @@ void MarkdownHighlighter::highlightBlock(const QString& text)
         return;
     }
 
-    // 4. Blockquotes (> ...) & Notion Callouts (> [!NOTE], > [!TIP], > [!WARNING], > [!INFO]).
+    // 4. Blockquotes (> ...) & Notion Callouts.
     if (const QRegularExpressionMatch quoteMatch = m_blockquoteRegex.match(text); quoteMatch.hasMatch()) {
         const int markerLen = static_cast<int>(quoteMatch.capturedLength(1));
         const int bodyStart = static_cast<int>(quoteMatch.capturedStart(2));
@@ -308,7 +328,7 @@ void MarkdownHighlighter::highlightBlock(const QString& text)
         setFormat(bodyStart, bodyLen, m_blockquoteFormat);
 
         static const QRegularExpression calloutRe(
-            QStringLiteral(R"(^(\[!(?:NOTE|TIP|WARNING|INFO)\]))"),
+            QStringLiteral(R"(^(\[!(?:NOTE|TIP|WARNING|INFO|IMPORTANT|CAUTION)\]))"),
             QRegularExpression::CaseInsensitiveOption);
         const QString bodyText = text.mid(bodyStart);
         if (const QRegularExpressionMatch calloutMatch = calloutRe.match(bodyText); calloutMatch.hasMatch()) {
@@ -359,7 +379,7 @@ void MarkdownHighlighter::applyInlineRules(const QString& text, int startOffset)
 {
     std::vector<std::pair<int, int>> protectedRanges;
 
-    // Inline code (`...`) is matched first so delimiters inside code are ignored by emphasis & link rules.
+    // Inline code (`...` or ```...```) is matched first.
     auto codeIt = m_inlineCodeRegex.globalMatch(text, startOffset);
     while (codeIt.hasNext()) {
         const QRegularExpressionMatch m = codeIt.next();
@@ -382,7 +402,7 @@ void MarkdownHighlighter::applyInlineRules(const QString& text, int startOffset)
         mergeSpanFormat(closeStart, closeLen, mutedCodeTick);
     }
 
-    // Wikilinks: [[Note]] and [[Note|Alias]] — protect from emphasis rules inside note titles.
+    // Wikilinks: [[Note]] and [[Note|Alias]]
     auto wikiIt = m_wikiLinkRegex.globalMatch(text, startOffset);
     while (wikiIt.hasNext()) {
         const QRegularExpressionMatch m = wikiIt.next();
@@ -498,7 +518,7 @@ MarkdownEditor::MarkdownEditor(QWidget* parent)
     setObjectName(QStringLiteral("NotionMarkdownEditor"));
     setFrameShape(QFrame::NoFrame);
     setWordWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);
-    setPlaceholderText(tr("Press '/' for commands, or start writing..."));
+    setPlaceholderText(tr("Press '/' for commands, '[[' to link a page, or start writing..."));
     document()->setDocumentMargin(12.0);
     setViewportMargins(kBlockGutterWidth, 0, 0, 0);
     viewport()->setMouseTracking(true);
@@ -518,6 +538,9 @@ MarkdownEditor::MarkdownEditor(QWidget* parent)
     m_slashMenu = new SlashCommandMenu(this);
     connect(m_slashMenu, &SlashCommandMenu::commandChosen, this, &MarkdownEditor::onSlashCommandChosen);
 
+    m_wikilinkMenu = new WikilinkMenu(this);
+    connect(m_wikilinkMenu, &WikilinkMenu::pageChosen, this, &MarkdownEditor::onWikilinkChosen);
+
     setupSelectionFormatBar();
 
     m_formatBarTimer = new QTimer(this);
@@ -534,6 +557,18 @@ MarkdownEditor::MarkdownEditor(QWidget* parent)
     connect(verticalScrollBar(), &QScrollBar::valueChanged, this, &MarkdownEditor::dismissFormatBar);
 
     applyNotionEditorStyle();
+}
+
+void MarkdownEditor::setDocumentContext(const QString& vaultPath, const QString& noteDirPath)
+{
+    m_vaultPath = vaultPath;
+    m_noteDirPath = noteDirPath;
+}
+
+void MarkdownEditor::setWikilinkProvider(
+    std::function<QVector<VaultIndex::PageSummary>(const QString& query)> provider)
+{
+    m_wikilinkProvider = std::move(provider);
 }
 
 void MarkdownEditor::setupSelectionFormatBar()
@@ -644,6 +679,14 @@ void MarkdownEditor::dismissSlashMenu()
     }
 }
 
+void MarkdownEditor::dismissWikilinkMenu()
+{
+    m_wikilinkTriggerPos = -1;
+    if (m_wikilinkMenu && m_wikilinkMenu->isVisible()) {
+        m_wikilinkMenu->hide();
+    }
+}
+
 void MarkdownEditor::dismissFormatBar()
 {
     if (m_formatBarTimer) {
@@ -739,6 +782,106 @@ void MarkdownEditor::toggleTodoPrefix()
     cursor.endEditBlock();
 }
 
+void MarkdownEditor::moveCurrentBlock(int direction)
+{
+    if (isReadOnly() || (direction != -1 && direction != 1)) {
+        return;
+    }
+
+    const QTextCursor origCursor = textCursor();
+    const QTextBlock curBlock = origCursor.block();
+    if (!curBlock.isValid()) {
+        return;
+    }
+
+    const QTextBlock swapBlock = (direction < 0) ? curBlock.previous() : curBlock.next();
+    if (!swapBlock.isValid()) {
+        return;
+    }
+
+    const int col = origCursor.positionInBlock();
+    const QString curText = curBlock.text();
+    const QString swapText = swapBlock.text();
+
+    QTextCursor editCursor(document());
+    editCursor.beginEditBlock();
+
+    const QTextBlock firstBlock = (direction < 0) ? swapBlock : curBlock;
+    const QTextBlock secondBlock = (direction < 0) ? curBlock : swapBlock;
+    const QString newFirstText = (direction < 0) ? curText : swapText;
+    const QString newSecondText = (direction < 0) ? swapText : curText;
+
+    editCursor.setPosition(firstBlock.position());
+    editCursor.setPosition(secondBlock.position() + secondBlock.length() - 1, QTextCursor::KeepAnchor);
+    editCursor.insertText(newFirstText + QLatin1Char('\n') + newSecondText);
+    editCursor.endEditBlock();
+
+    const int targetBlockNum = swapBlock.blockNumber();
+    const QTextBlock newCurBlock = document()->findBlockByNumber(targetBlockNum);
+    if (newCurBlock.isValid()) {
+        QTextCursor restored(newCurBlock);
+        restored.setPosition(newCurBlock.position() + std::min(col, static_cast<int>(newCurBlock.text().size())));
+        setTextCursor(restored);
+    }
+}
+
+void MarkdownEditor::duplicateCurrentBlock()
+{
+    if (isReadOnly()) {
+        return;
+    }
+
+    QTextCursor cursor = textCursor();
+    const QTextBlock block = cursor.block();
+    if (!block.isValid()) {
+        return;
+    }
+
+    const QString line = block.text();
+    const int col = cursor.positionInBlock();
+
+    cursor.beginEditBlock();
+    cursor.movePosition(QTextCursor::EndOfBlock);
+    cursor.insertBlock();
+    cursor.insertText(line);
+    cursor.endEditBlock();
+
+    const QTextBlock duplicated = cursor.block();
+    if (duplicated.isValid()) {
+        cursor.setPosition(duplicated.position() + std::min(col, static_cast<int>(duplicated.text().size())));
+        setTextCursor(cursor);
+    }
+}
+
+void MarkdownEditor::deleteCurrentBlock()
+{
+    if (isReadOnly()) {
+        return;
+    }
+
+    QTextCursor cursor = textCursor();
+    const QTextBlock block = cursor.block();
+    if (!block.isValid()) {
+        return;
+    }
+
+    cursor.beginEditBlock();
+    if (document()->blockCount() == 1) {
+        cursor.select(QTextCursor::BlockUnderCursor);
+        cursor.removeSelectedText();
+    } else if (block.next().isValid()) {
+        cursor.setPosition(block.position());
+        cursor.setPosition(block.next().position(), QTextCursor::KeepAnchor);
+        cursor.removeSelectedText();
+    } else {
+        cursor.setPosition(block.previous().position() + block.previous().length() - 1);
+        cursor.setPosition(block.position() + block.text().size(), QTextCursor::KeepAnchor);
+        cursor.removeSelectedText();
+    }
+    cursor.endEditBlock();
+    setTextCursor(cursor);
+}
+
 void MarkdownEditor::paintBlockGutter(QPaintEvent* event)
 {
     const NotionPalette np = NotionTheme::paletteFor(palette());
@@ -797,7 +940,7 @@ void MarkdownEditor::handleGutterLeave()
     }
 }
 
-void MarkdownEditor::handleGutterClick(const QPoint& gutterPos)
+void MarkdownEditor::handleGutterClick(const QPoint& gutterPos, Qt::KeyboardModifiers modifiers)
 {
     if (isReadOnly()) {
         return;
@@ -806,6 +949,11 @@ void MarkdownEditor::handleGutterClick(const QPoint& gutterPos)
     const QTextCursor hit = cursorForPosition(QPoint(2, gutterPos.y()));
     const QTextBlock block = hit.block();
     if (!block.isValid()) {
+        return;
+    }
+
+    if (modifiers.testFlag(Qt::ShiftModifier)) {
+        showBlockActionsMenuForBlock(block.blockNumber(), m_blockGutter->mapToGlobal(gutterPos));
         return;
     }
 
@@ -824,15 +972,104 @@ void MarkdownEditor::handleGutterClick(const QPoint& gutterPos)
     m_slashMenu->openAt(globalPos, QString{});
 }
 
+void MarkdownEditor::handleGutterContextMenu(const QPoint& gutterPos, const QPoint& globalPos)
+{
+    if (isReadOnly()) {
+        return;
+    }
+
+    const QTextCursor hit = cursorForPosition(QPoint(2, gutterPos.y()));
+    if (!hit.block().isValid()) {
+        return;
+    }
+    showBlockActionsMenuForBlock(hit.block().blockNumber(), globalPos);
+}
+
+void MarkdownEditor::showBlockActionsMenuForBlock(int blockNumber, const QPoint& globalPos)
+{
+    const QTextBlock block = document()->findBlockByNumber(blockNumber);
+    if (!block.isValid()) {
+        return;
+    }
+
+    setTextCursor(QTextCursor(block));
+    setFocus();
+
+    QMenu menu(this);
+    QMenu* turnInto = menu.addMenu(tr("Turn into"));
+    connect(turnInto->addAction(tr("Text")), &QAction::triggered, this, [this, blockNumber]() {
+        setBlockPrefix(blockNumber, QString{});
+    });
+    connect(turnInto->addAction(tr("Heading 1")), &QAction::triggered, this, [this, blockNumber]() {
+        setBlockPrefix(blockNumber, QStringLiteral("# "));
+    });
+    connect(turnInto->addAction(tr("Heading 2")), &QAction::triggered, this, [this, blockNumber]() {
+        setBlockPrefix(blockNumber, QStringLiteral("## "));
+    });
+    connect(turnInto->addAction(tr("Heading 3")), &QAction::triggered, this, [this, blockNumber]() {
+        setBlockPrefix(blockNumber, QStringLiteral("### "));
+    });
+    connect(turnInto->addAction(tr("To-do list")), &QAction::triggered, this, [this, blockNumber]() {
+        setBlockPrefix(blockNumber, QStringLiteral("- [ ] "));
+    });
+    connect(turnInto->addAction(tr("Bulleted list")), &QAction::triggered, this, [this, blockNumber]() {
+        setBlockPrefix(blockNumber, QStringLiteral("- "));
+    });
+    connect(turnInto->addAction(tr("Quote")), &QAction::triggered, this, [this, blockNumber]() {
+        setBlockPrefix(blockNumber, QStringLiteral("> "));
+    });
+    connect(turnInto->addAction(tr("Callout — Note")), &QAction::triggered, this, [this, blockNumber]() {
+        setBlockPrefix(blockNumber, QStringLiteral("> [!NOTE] "));
+    });
+
+    menu.addSeparator();
+    QAction* moveUpAct = menu.addAction(tr("Move Up (Alt+↑)"));
+    moveUpAct->setEnabled(block.previous().isValid());
+    connect(moveUpAct, &QAction::triggered, this, [this]() { moveCurrentBlock(-1); });
+
+    QAction* moveDownAct = menu.addAction(tr("Move Down (Alt+↓)"));
+    moveDownAct->setEnabled(block.next().isValid());
+    connect(moveDownAct, &QAction::triggered, this, [this]() { moveCurrentBlock(1); });
+
+    QAction* dupAct = menu.addAction(tr("Duplicate Block (Ctrl+D)"));
+    connect(dupAct, &QAction::triggered, this, &MarkdownEditor::duplicateCurrentBlock);
+
+    QAction* delAct = menu.addAction(tr("Delete Block"));
+    connect(delAct, &QAction::triggered, this, &MarkdownEditor::deleteCurrentBlock);
+
+    menu.exec(globalPos);
+}
+
+void MarkdownEditor::setBlockPrefix(int blockNumber, const QString& prefix)
+{
+    const QTextBlock block = document()->findBlockByNumber(blockNumber);
+    if (!block.isValid() || isReadOnly()) {
+        return;
+    }
+
+    static const QRegularExpression existingPrefixRe(
+        QStringLiteral(R"(^\s*(?:#{1,6}\s+|-\s+\[[ xX]\]\s+|[-*+]\s+|\d+[.)]\s+|>\s*(?:\[![A-Za-z]+\]\s*)?))"));
+    const QString line = block.text();
+    const QRegularExpressionMatch m = existingPrefixRe.match(line);
+
+    QTextCursor c(block);
+    c.beginEditBlock();
+    if (m.hasMatch()) {
+        c.movePosition(QTextCursor::Right, QTextCursor::KeepAnchor, static_cast<int>(m.capturedLength(0)));
+        c.removeSelectedText();
+    }
+    if (!prefix.isEmpty()) {
+        c.insertText(prefix);
+    }
+    c.endEditBlock();
+    setTextCursor(c);
+}
+
 QString MarkdownEditor::wikilinkAtPosition(const QPoint& viewportPos) const
 {
     const QTextCursor cursor = cursorForPosition(viewportPos);
     const QTextBlock block = cursor.block();
-    if (!block.isValid()) {
-        return {};
-    }
-
-    if (block.userState() > 0) {
+    if (!block.isValid() || block.userState() > 0) {
         return {};
     }
 
@@ -869,8 +1106,7 @@ QString MarkdownEditor::wikilinkAtPosition(const QPoint& viewportPos) const
                     const QString inner = line.mid(i + 2, closePos - (i + 2));
                     if (!inner.contains(QLatin1Char('[')) && !inner.contains(QLatin1Char(']'))) {
                         const qsizetype pipePos = inner.indexOf(QLatin1Char('|'));
-                        const QString target = (pipePos >= 0) ? inner.left(pipePos).trimmed() : inner.trimmed();
-                        return target;
+                        return (pipePos >= 0) ? inner.left(pipePos).trimmed() : inner.trimmed();
                     }
                 }
                 i = linkEnd;
@@ -884,9 +1120,33 @@ QString MarkdownEditor::wikilinkAtPosition(const QPoint& viewportPos) const
     return {};
 }
 
+QString MarkdownEditor::markdownLinkAtPosition(const QPoint& viewportPos) const
+{
+    const QTextCursor cursor = cursorForPosition(viewportPos);
+    const QTextBlock block = cursor.block();
+    if (!block.isValid() || block.userState() > 0) {
+        return {};
+    }
+
+    const QString line = block.text();
+    const qsizetype col = cursor.positionInBlock();
+    static const QRegularExpression linkRe(QStringLiteral(R"(\[([^\]]+)\]\(([^)\s]+)\))"));
+
+    auto it = linkRe.globalMatch(line);
+    while (it.hasNext()) {
+        const QRegularExpressionMatch m = it.next();
+        if (col >= m.capturedStart(0) && col < m.capturedEnd(0)) {
+            if (m.capturedStart(0) > 0 && line.at(m.capturedStart(0) - 1) == QLatin1Char('!')) {
+                continue;
+            }
+            return m.captured(2).trimmed();
+        }
+    }
+    return {};
+}
+
 void MarkdownEditor::configureTypography()
 {
-    // Authentic Notion sans-serif prose typography (monospace reserved for code spans & blocks).
     QFont editorFont(NotionTheme::preferredProseFontFamily());
     editorFont.setPointSizeF(11.5);
     editorFont.setStyleStrategy(QFont::PreferAntialias);
@@ -925,7 +1185,43 @@ void MarkdownEditor::keyPressEvent(QKeyEvent* event)
         }
     }
 
+    if (m_wikilinkMenu && m_wikilinkMenu->isVisible()) {
+        if (event->key() == Qt::Key_Up) {
+            m_wikilinkMenu->moveSelection(-1);
+            event->accept();
+            return;
+        }
+        if (event->key() == Qt::Key_Down) {
+            m_wikilinkMenu->moveSelection(1);
+            event->accept();
+            return;
+        }
+        if (event->key() == Qt::Key_Escape) {
+            dismissWikilinkMenu();
+            event->accept();
+            return;
+        }
+        if (event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter || event->key() == Qt::Key_Tab) {
+            if (m_wikilinkMenu->acceptCurrentSelection()) {
+                event->accept();
+                return;
+            }
+        }
+    }
+
     const Qt::KeyboardModifiers mods = event->modifiers();
+    if (!isReadOnly() && mods == Qt::AltModifier) {
+        if (event->key() == Qt::Key_Up) {
+            moveCurrentBlock(-1);
+            event->accept();
+            return;
+        }
+        if (event->key() == Qt::Key_Down) {
+            moveCurrentBlock(1);
+            event->accept();
+            return;
+        }
+    }
     if (!isReadOnly() && mods == Qt::ControlModifier) {
         if (event->key() == Qt::Key_B) {
             wrapSelection(QStringLiteral("**"), QStringLiteral("**"));
@@ -939,6 +1235,11 @@ void MarkdownEditor::keyPressEvent(QKeyEvent* event)
         }
         if (event->key() == Qt::Key_E) {
             wrapSelection(QStringLiteral("`"), QStringLiteral("`"));
+            event->accept();
+            return;
+        }
+        if (event->key() == Qt::Key_D) {
+            duplicateCurrentBlock();
             event->accept();
             return;
         }
@@ -1002,13 +1303,37 @@ void MarkdownEditor::keyPressEvent(QKeyEvent* event)
             const bool atValidTrigger = !insideCodeFence
                 && (col == 1 || (col > 1 && line.at(col - 2).isSpace()));
             if (atValidTrigger) {
+                dismissWikilinkMenu();
                 m_slashTriggerPos = pos - 1;
                 const QRect rect = cursorRect();
                 const QPoint globalPos = viewport()->mapToGlobal(QPoint(rect.left(), rect.bottom() + 4));
                 m_slashMenu->openAt(globalPos, QString{});
+                return;
             }
         } else if (m_slashTriggerPos >= 0) {
             updateSlashMenuAfterEdit();
+        }
+
+        if (event->text() == QStringLiteral("[") && m_wikilinkProvider) {
+            const QTextCursor cursor = textCursor();
+            const int col = cursor.positionInBlock();
+            const QString line = cursor.block().text();
+            const bool insideCodeFence = cursor.block().userState() > 0;
+            if (!insideCodeFence && col >= 2 && line.mid(col - 2, 2) == QStringLiteral("[[")) {
+                dismissSlashMenu();
+                m_wikilinkTriggerPos = cursor.position() - 2;
+                const QVector<VaultIndex::PageSummary> candidates = m_wikilinkProvider(QString{});
+                if (!candidates.isEmpty()) {
+                    const QRect rect = cursorRect();
+                    const QPoint globalPos = viewport()->mapToGlobal(QPoint(rect.left(), rect.bottom() + 4));
+                    m_wikilinkMenu->openAt(globalPos, candidates);
+                } else {
+                    m_wikilinkTriggerPos = -1;
+                }
+                return;
+            }
+        } else if (m_wikilinkTriggerPos >= 0) {
+            updateWikilinkMenuAfterEdit();
         }
     }
 }
@@ -1024,13 +1349,21 @@ void MarkdownEditor::keyReleaseEvent(QKeyEvent* event)
 void MarkdownEditor::mousePressEvent(QMouseEvent* event)
 {
     dismissSlashMenu();
+    dismissWikilinkMenu();
     dismissFormatBar();
 
     if (event->button() == Qt::LeftButton && event->modifiers().testFlag(Qt::ControlModifier)) {
-        const QString target = wikilinkAtPosition(event->position().toPoint());
-        if (!target.isEmpty()) {
+        const QString wikiTarget = wikilinkAtPosition(event->position().toPoint());
+        if (!wikiTarget.isEmpty()) {
             setPointingCursor(false);
-            emit wikilinkActivated(target);
+            emit wikilinkActivated(wikiTarget);
+            event->accept();
+            return;
+        }
+        const QString mdTarget = markdownLinkAtPosition(event->position().toPoint());
+        if (!mdTarget.isEmpty()) {
+            setPointingCursor(false);
+            emit markdownLinkActivated(mdTarget);
             event->accept();
             return;
         }
@@ -1050,7 +1383,6 @@ void MarkdownEditor::mouseMoveEvent(QMouseEvent* event)
 {
     const QPoint pos = event->position().toPoint();
 
-    // Update Notion left '+' gutter to track hovered block with minimal repaint.
     const QTextCursor hoverCursor = cursorForPosition(pos);
     const int blockNum = hoverCursor.block().isValid() ? hoverCursor.block().blockNumber() : -1;
     if (blockNum != m_hoveredBlockNumber) {
@@ -1060,7 +1392,7 @@ void MarkdownEditor::mouseMoveEvent(QMouseEvent* event)
     }
 
     if (event->modifiers().testFlag(Qt::ControlModifier)) {
-        setPointingCursor(!wikilinkAtPosition(pos).isEmpty());
+        setPointingCursor(!wikilinkAtPosition(pos).isEmpty() || !markdownLinkAtPosition(pos).isEmpty());
     } else if (m_pointingCursorActive) {
         setPointingCursor(false);
     }
@@ -1095,16 +1427,21 @@ void MarkdownEditor::resizeEvent(QResizeEvent* event)
 void MarkdownEditor::focusOutEvent(QFocusEvent* event)
 {
     dismissSlashMenu();
+    dismissWikilinkMenu();
     dismissFormatBar();
     QPlainTextEdit::focusOutEvent(event);
 }
 
 void MarkdownEditor::changeEvent(QEvent* event)
 {
-    static const void* inCall = nullptr;
-    if (inCall == this) return;
-    struct Guard { const void*& p; const void* prev; ~Guard() { p = prev; } } guard{inCall, inCall};
-    inCall = this;
+    if (m_inChangeEvent) {
+        return;
+    }
+    m_inChangeEvent = true;
+    struct Guard {
+        bool& f;
+        ~Guard() { f = false; }
+    } guard{m_inChangeEvent};
 
     QPlainTextEdit::changeEvent(event);
     if (event->type() == QEvent::PaletteChange || event->type() == QEvent::ApplicationPaletteChange) {
@@ -1116,6 +1453,106 @@ void MarkdownEditor::changeEvent(QEvent* event)
             m_blockGutter->update();
         }
     }
+}
+
+bool MarkdownEditor::canInsertFromMimeData(const QMimeData* source) const
+{
+    if (source && (source->hasImage() || source->hasUrls())) {
+        return true;
+    }
+    return QPlainTextEdit::canInsertFromMimeData(source);
+}
+
+bool MarkdownEditor::saveImageToVaultAssets(const QImage& image, QString& outMarkdownLink)
+{
+    if (image.isNull()) {
+        return false;
+    }
+
+    const QString baseDir = !m_vaultPath.isEmpty() ? m_vaultPath : m_noteDirPath;
+    if (baseDir.isEmpty()) {
+        return false;
+    }
+
+    const QString assetsDir = QDir(baseDir).filePath(QStringLiteral("assets"));
+    if (!QDir().mkpath(assetsDir)) {
+        return false;
+    }
+
+    const QString stamp = QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd-HHmmss"));
+    const QString desiredPath = QDir(assetsDir).filePath(QStringLiteral("image-%1.png").arg(stamp));
+    const QString destPath = UiUtils::uniqueFilePath(desiredPath, QStringLiteral("Copy"));
+
+    if (!image.save(destPath, "PNG")) {
+        return false;
+    }
+
+    const QString relOrigin = !m_noteDirPath.isEmpty() ? m_noteDirPath : baseDir;
+    const QString relPath = QDir(relOrigin).relativeFilePath(destPath);
+    outMarkdownLink = QStringLiteral("![image](%1)").arg(relPath);
+    return true;
+}
+
+void MarkdownEditor::insertFromMimeData(const QMimeData* source)
+{
+    if (isReadOnly() || !source) {
+        return;
+    }
+
+    if (source->hasImage()) {
+        const QImage img = qvariant_cast<QImage>(source->imageData());
+        QString mdLink;
+        if (saveImageToVaultAssets(img, mdLink)) {
+            textCursor().insertText(mdLink);
+            return;
+        }
+    }
+
+    if (source->hasUrls()) {
+        QStringList insertions;
+        const QString baseDir = !m_vaultPath.isEmpty() ? m_vaultPath : m_noteDirPath;
+        const QString relOrigin = !m_noteDirPath.isEmpty() ? m_noteDirPath : baseDir;
+
+        for (const QUrl& url : source->urls()) {
+            if (!url.isLocalFile()) {
+                continue;
+            }
+            const QFileInfo info(url.toLocalFile());
+            if (!info.exists() || !info.isFile()) {
+                continue;
+            }
+
+            if (isImageExtension(info.fileName()) && !baseDir.isEmpty()) {
+                const QString canonSrc = info.canonicalFilePath();
+                QString targetPath = canonSrc;
+                if (!canonSrc.startsWith(baseDir + QLatin1Char('/'))) {
+                    const QString assetsDir = QDir(baseDir).filePath(QStringLiteral("assets"));
+                    if (QDir().mkpath(assetsDir)) {
+                        const QString dest = UiUtils::uniqueFilePath(
+                            QDir(assetsDir).filePath(info.fileName()),
+                            QStringLiteral("Copy"));
+                        if (QFile::copy(canonSrc, dest)) {
+                            targetPath = dest;
+                        }
+                    }
+                }
+                const QString relPath = QDir(relOrigin).relativeFilePath(targetPath);
+                insertions.append(QStringLiteral("![%1](%2)").arg(info.completeBaseName(), relPath));
+            } else if (UiUtils::isSupportedDocumentFile(info.fileName())) {
+                const QString targetName = SheetIO::isSheetFile(info.fileName())
+                    ? info.fileName()
+                    : info.completeBaseName();
+                insertions.append(QStringLiteral("[[%1]]").arg(targetName));
+            }
+        }
+
+        if (!insertions.isEmpty()) {
+            textCursor().insertText(insertions.join(QLatin1Char('\n')));
+            return;
+        }
+    }
+
+    QPlainTextEdit::insertFromMimeData(source);
 }
 
 void MarkdownEditor::updateSelectionFormatBar()
@@ -1131,7 +1568,6 @@ void MarkdownEditor::updateSelectionFormatBar()
         return;
     }
 
-    // Position the floating bubble toolbar cleanly above the start of the selection.
     QTextCursor startCursor(document());
     startCursor.setPosition(cursor.selectionStart());
     const QRect selRect = cursorRect(startCursor);
@@ -1181,6 +1617,29 @@ void MarkdownEditor::onSlashCommandChosen(const SlashCommandItem& item)
     setFocus();
 }
 
+void MarkdownEditor::onWikilinkChosen(const QString& targetLinkText)
+{
+    if (isReadOnly() || targetLinkText.isEmpty()) {
+        return;
+    }
+
+    QTextCursor cursor = textCursor();
+    const int currentPos = cursor.position();
+    const int triggerPos = m_wikilinkTriggerPos;
+    m_wikilinkTriggerPos = -1;
+
+    cursor.beginEditBlock();
+    if (triggerPos >= 0 && triggerPos <= currentPos) {
+        cursor.setPosition(triggerPos);
+        cursor.setPosition(currentPos, QTextCursor::KeepAnchor);
+        cursor.removeSelectedText();
+    }
+    cursor.insertText(QStringLiteral("[[%1]]").arg(targetLinkText));
+    cursor.endEditBlock();
+    setTextCursor(cursor);
+    setFocus();
+}
+
 void MarkdownEditor::updateSlashMenuAfterEdit()
 {
     if (m_slashTriggerPos < 0 || !m_slashMenu) {
@@ -1213,6 +1672,42 @@ void MarkdownEditor::updateSlashMenuAfterEdit()
     m_slashMenu->updateFilter(query);
     if (!m_slashMenu->hasMatches()) {
         dismissSlashMenu();
+    }
+}
+
+void MarkdownEditor::updateWikilinkMenuAfterEdit()
+{
+    if (m_wikilinkTriggerPos < 0 || !m_wikilinkMenu || !m_wikilinkProvider) {
+        dismissWikilinkMenu();
+        return;
+    }
+
+    const QTextCursor cursor = textCursor();
+    const int pos = cursor.position();
+    if (pos < m_wikilinkTriggerPos + 2) {
+        dismissWikilinkMenu();
+        return;
+    }
+
+    const QTextBlock block = cursor.block();
+    const int triggerCol = m_wikilinkTriggerPos - block.position();
+    const int curCol = cursor.positionInBlock();
+    const QString line = block.text();
+
+    if (triggerCol < 0 || triggerCol + 1 >= line.size() || line.mid(triggerCol, 2) != QStringLiteral("[[")) {
+        dismissWikilinkMenu();
+        return;
+    }
+
+    const QString query = line.mid(triggerCol + 2, curCol - (triggerCol + 2));
+    if (query.contains(QLatin1Char('[')) || query.contains(QLatin1Char(']')) || query.size() > 64) {
+        dismissWikilinkMenu();
+        return;
+    }
+
+    m_wikilinkMenu->updateCandidates(m_wikilinkProvider(query));
+    if (!m_wikilinkMenu->hasMatches()) {
+        dismissWikilinkMenu();
     }
 }
 
@@ -1328,54 +1823,87 @@ void MarkdownEditor::handleReturnKey()
     const QString lineText = block.text();
     const int colInBlock = cursor.positionInBlock();
 
-    if (block.userState() == 0 && colInBlock == lineText.size()) {
+    if (block.userState() == 0) {
         static const QRegularExpression taskRe(QStringLiteral(R"(^(\s*[-*+]\s+)\[[ xX]\]\s+(.*)$)"));
         if (const QRegularExpressionMatch m = taskRe.match(lineText); m.hasMatch()) {
-            cursor.beginEditBlock();
-            if (m.captured(2).trimmed().isEmpty()) {
-                cursor.movePosition(QTextCursor::StartOfBlock);
-                cursor.movePosition(QTextCursor::EndOfBlock, QTextCursor::KeepAnchor);
-                cursor.removeSelectedText();
-            } else {
-                cursor.insertBlock();
-                cursor.insertText(m.captured(1) + QStringLiteral("[ ] "));
+            const int prefixLen = static_cast<int>(m.capturedStart(2));
+            if (colInBlock >= prefixLen) {
+                cursor.beginEditBlock();
+                if (m.captured(2).trimmed().isEmpty()) {
+                    cursor.movePosition(QTextCursor::StartOfBlock);
+                    cursor.movePosition(QTextCursor::EndOfBlock, QTextCursor::KeepAnchor);
+                    cursor.removeSelectedText();
+                } else {
+                    cursor.insertBlock();
+                    cursor.insertText(m.captured(1) + QStringLiteral("[ ] "));
+                }
+                cursor.endEditBlock();
+                setTextCursor(cursor);
+                return;
             }
-            cursor.endEditBlock();
-            setTextCursor(cursor);
-            return;
         }
 
         static const QRegularExpression bulletRe(QStringLiteral(R"(^(\s*[-*+]\s+)(.*)$)"));
         if (const QRegularExpressionMatch m = bulletRe.match(lineText); m.hasMatch()) {
-            cursor.beginEditBlock();
-            if (m.captured(2).trimmed().isEmpty()) {
-                cursor.movePosition(QTextCursor::StartOfBlock);
-                cursor.movePosition(QTextCursor::EndOfBlock, QTextCursor::KeepAnchor);
-                cursor.removeSelectedText();
-            } else {
-                cursor.insertBlock();
-                cursor.insertText(m.captured(1));
+            const int prefixLen = static_cast<int>(m.capturedLength(1));
+            if (colInBlock >= prefixLen) {
+                cursor.beginEditBlock();
+                if (m.captured(2).trimmed().isEmpty()) {
+                    cursor.movePosition(QTextCursor::StartOfBlock);
+                    cursor.movePosition(QTextCursor::EndOfBlock, QTextCursor::KeepAnchor);
+                    cursor.removeSelectedText();
+                } else {
+                    cursor.insertBlock();
+                    cursor.insertText(m.captured(1));
+                }
+                cursor.endEditBlock();
+                setTextCursor(cursor);
+                return;
             }
-            cursor.endEditBlock();
-            setTextCursor(cursor);
-            return;
         }
 
         static const QRegularExpression numRe(QStringLiteral(R"(^(\s*)(\d+)([.)]\s+)(.*)$)"));
         if (const QRegularExpressionMatch m = numRe.match(lineText); m.hasMatch()) {
-            cursor.beginEditBlock();
-            if (m.captured(4).trimmed().isEmpty()) {
-                cursor.movePosition(QTextCursor::StartOfBlock);
-                cursor.movePosition(QTextCursor::EndOfBlock, QTextCursor::KeepAnchor);
-                cursor.removeSelectedText();
-            } else {
-                const int nextNum = m.captured(2).toInt() + 1;
-                cursor.insertBlock();
-                cursor.insertText(m.captured(1) + QString::number(nextNum) + m.captured(3));
+            const int prefixLen = static_cast<int>(m.capturedStart(4));
+            if (colInBlock >= prefixLen) {
+                cursor.beginEditBlock();
+                if (m.captured(4).trimmed().isEmpty()) {
+                    cursor.movePosition(QTextCursor::StartOfBlock);
+                    cursor.movePosition(QTextCursor::EndOfBlock, QTextCursor::KeepAnchor);
+                    cursor.removeSelectedText();
+                } else {
+                    const int nextNum = m.captured(2).toInt() + 1;
+                    cursor.insertBlock();
+                    cursor.insertText(m.captured(1) + QString::number(nextNum) + m.captured(3));
+                }
+                cursor.endEditBlock();
+                setTextCursor(cursor);
+                return;
             }
-            cursor.endEditBlock();
-            setTextCursor(cursor);
-            return;
+        }
+
+        static const QRegularExpression quoteRe(QStringLiteral(R"(^(\s{0,3}(?:>\s?)+)(.*)$)"));
+        if (const QRegularExpressionMatch m = quoteRe.match(lineText); m.hasMatch()) {
+            const QString body = m.captured(2);
+            const bool isCalloutOnly = body.trimmed().startsWith(QStringLiteral("[!"));
+            if (!isCalloutOnly && colInBlock >= static_cast<int>(m.capturedLength(1))) {
+                cursor.beginEditBlock();
+                if (body.trimmed().isEmpty()) {
+                    cursor.movePosition(QTextCursor::StartOfBlock);
+                    cursor.movePosition(QTextCursor::EndOfBlock, QTextCursor::KeepAnchor);
+                    cursor.removeSelectedText();
+                } else {
+                    QString qPrefix = m.captured(1);
+                    if (!qPrefix.endsWith(QLatin1Char(' '))) {
+                        qPrefix.append(QLatin1Char(' '));
+                    }
+                    cursor.insertBlock();
+                    cursor.insertText(qPrefix);
+                }
+                cursor.endEditBlock();
+                setTextCursor(cursor);
+                return;
+            }
         }
     }
 

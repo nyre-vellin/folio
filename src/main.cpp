@@ -19,7 +19,7 @@ int main(int argc, char* argv[])
     QCoreApplication::setOrganizationName(QStringLiteral("FolioPKM"));
     QCoreApplication::setOrganizationDomain(QStringLiteral("foliopkm.local"));
     QCoreApplication::setApplicationName(QStringLiteral("Folio"));
-    QCoreApplication::setApplicationVersion(QStringLiteral("0.6.0"));
+    QCoreApplication::setApplicationVersion(QStringLiteral("0.7.0"));
     QGuiApplication::setDesktopFileName(QStringLiteral("folio"));
     QApplication::setWindowIcon(QIcon(QStringLiteral(":/icons/app_icon.svg")));
 
@@ -28,6 +28,7 @@ int main(int argc, char* argv[])
         uiFont.setPointSizeF(10.0);
     }
     app.setFont(uiFont);
+    NotionTheme::loadSavedThemeMode();
     NotionTheme::applyToApplication(app);
 
     QCommandLineParser parser;

@@ -2,6 +2,7 @@
 
 #include "PageMetadata.h"
 
+#include <QPixmap>
 #include <QString>
 #include <QWidget>
 
@@ -22,6 +23,7 @@ class PageHeaderWidget final : public QWidget
 public:
     explicit PageHeaderWidget(QWidget* parent = nullptr);
 
+    void setVaultPath(const QString& vaultPath);
     void setMetadata(const PageMetadata& meta, const QString& fallbackTitle);
     [[nodiscard]] PageMetadata metadata() const;
     [[nodiscard]] QString displayTitle() const;
@@ -51,16 +53,21 @@ private slots:
 private:
     void refreshVisuals();
     void refreshCoverBanner();
+    void updateCoverScaledPixmap();
     void refreshTagsUi();
     void refreshPropertiesUi();
     void applyPaletteStyles();
+    [[nodiscard]] QString resolveCoverPath(const QString& coverValue) const;
 
     static constexpr int kCenteredColumnMaxWidth = 860;
 
     PageMetadata m_meta;
+    QString m_vaultPath;
     QString m_fallbackTitle;
+    QPixmap m_coverSourcePixmap;
     bool m_suppressSignals{false};
     bool m_fullWidth{false};
+    bool m_inChangeEvent{false};
 
     QFrame* m_coverBanner{nullptr};
     QLabel* m_coverImageLabel{nullptr};

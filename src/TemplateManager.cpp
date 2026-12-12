@@ -1,6 +1,7 @@
 #include "TemplateManager.h"
 
 #include "SheetIO.h"
+#include "UiUtils.h"
 
 #include <QComboBox>
 #include <QDate>
@@ -672,8 +673,5 @@ bool TemplateManager::writeFileAtomically(const QString& filePath,
 
 bool TemplateManager::isValidNoteName(const QString& name)
 {
-    if (name.isEmpty() || name == QStringLiteral(".") || name == QStringLiteral("..")) {
-        return false;
-    }
-    return !name.contains(QLatin1Char('/')) && !name.contains(QLatin1Char('\\'));
+    return UiUtils::isValidEntryName(name);
 }

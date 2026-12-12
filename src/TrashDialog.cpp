@@ -1,6 +1,7 @@
 #include "TrashDialog.h"
 
 #include "SheetIO.h"
+#include "UiUtils.h"
 
 #include <QDateTime>
 #include <QDir>
@@ -25,29 +26,6 @@ bool isSupportedTrashFile(const QString& fileName)
 {
     return fileName.endsWith(QStringLiteral(".md"), Qt::CaseInsensitive)
         || SheetIO::isSheetFile(fileName);
-}
-
-QString uniqueFilePath(const QString& desiredPath, const QString& suffixTag)
-{
-    if (!QFileInfo::exists(desiredPath)) {
-        return desiredPath;
-    }
-
-    const QFileInfo info(desiredPath);
-    const QDir dir = info.absoluteDir();
-    const QString base = info.completeBaseName();
-    const QString ext = info.suffix();
-
-    for (int i = 1; i < 10000; ++i) {
-        const QString candidateName = ext.isEmpty()
-            ? QStringLiteral("%1 (%2 %3)").arg(base, suffixTag).arg(i)
-            : QStringLiteral("%1 (%2 %3).%4").arg(base, suffixTag).arg(i).arg(ext);
-        const QString candidate = dir.filePath(candidateName);
-        if (!QFileInfo::exists(candidate)) {
-            return candidate;
-        }
-    }
-    return desiredPath;
 }
 } // namespace
 
@@ -143,30 +121,39 @@ bool TrashDialog::moveFileToTrash(const QString& vaultPath,
                                   QString* trashedPathOut,
                                   QString* errorOut)
 {
-    if (vaultPath.isEmpty() || absFilePath.isEmpty()) {
+    return movePathToTrash(vaultPath, absFilePath, trashedPathOut, errorOut);
+}
+
+bool TrashDialog::movePathToTrash(const QString& vaultPath,
+                                  const QString& absPath,
+                                  QString* trashedPathOut,
+                                  QString* errorOut)
+{
+    if (vaultPath.isEmpty() || absPath.isEmpty()) {
         if (errorOut) {
-            *errorOut = QObject::tr("Invalid vault or file path.");
+            *errorOut = QObject::tr("Invalid vault or path.");
         }
         return false;
     }
 
-    const QFileInfo srcInfo(absFilePath);
-    if (!srcInfo.exists() || !srcInfo.isFile()) {
+    const QFileInfo srcInfo(absPath);
+    if (!srcInfo.exists()) {
         if (errorOut) {
-            *errorOut = QObject::tr("File does not exist.");
+            *errorOut = QObject::tr("Item does not exist.");
         }
         return false;
     }
 
+    const QString canonicalSrc = srcInfo.canonicalFilePath();
     const QDir vaultDir(vaultPath);
-    QString relPath = vaultDir.relativeFilePath(srcInfo.canonicalFilePath());
-    if (relPath.isEmpty() || relPath.startsWith(QStringLiteral(".."))) {
+    QString relPath = vaultDir.relativeFilePath(canonicalSrc);
+    if (relPath.isEmpty() || relPath == QStringLiteral(".") || relPath.startsWith(QStringLiteral(".."))) {
         relPath = srcInfo.fileName();
     }
 
     const QString trashRoot = trashDirPath(vaultPath);
     QString destPath = QDir(trashRoot).filePath(relPath);
-    destPath = uniqueFilePath(destPath, QStringLiteral("deleted"));
+    destPath = UiUtils::uniqueFilePath(destPath, QStringLiteral("deleted"));
 
     const QFileInfo destInfo(destPath);
     if (!QDir().mkpath(destInfo.absolutePath())) {
@@ -176,7 +163,7 @@ bool TrashDialog::moveFileToTrash(const QString& vaultPath,
         return false;
     }
 
-    if (!QFile::rename(srcInfo.canonicalFilePath(), destPath)) {
+    if (!QFile::rename(canonicalSrc, destPath)) {
         if (errorOut) {
             *errorOut = QObject::tr("Failed to move \"%1\" to Trash.").arg(srcInfo.fileName());
         }
@@ -263,7 +250,7 @@ void TrashDialog::onRestoreSelected()
     }
 
     QString targetPath = QDir(m_vaultPath).filePath(origRel);
-    targetPath = uniqueFilePath(targetPath, QStringLiteral("restored"));
+    targetPath = UiUtils::uniqueFilePath(targetPath, QStringLiteral("restored"));
 
     const QFileInfo targetInfo(targetPath);
     if (!QDir().mkpath(targetInfo.absolutePath())) {

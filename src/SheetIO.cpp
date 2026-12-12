@@ -97,6 +97,51 @@ void normalizeSheetData(SheetData& data)
     data.columnCount = maxCols;
 }
 
+QString sanitizeSheetName(QString name)
+{
+    name = name.trimmed();
+    for (const QChar bad : QStringLiteral("\\/?*[]:")) {
+        name.remove(bad);
+    }
+    if (name.size() > 31) {
+        name = name.left(31);
+    }
+    return name;
+}
+
+QString readOpenXlsxCellText(const OpenXLSX::XLCell& cell)
+{
+    if (cell.hasFormula()) {
+        const std::string formula = cell.formula().get();
+        if (!formula.empty()) {
+            QString text = QString::fromStdString(formula);
+            if (!text.startsWith(QLatin1Char('='))) {
+                text.prepend(QLatin1Char('='));
+            }
+            return text;
+        }
+    }
+
+    const auto& val = cell.value();
+    switch (val.type()) {
+    case OpenXLSX::XLValueType::Integer:
+        return QString::number(val.get<std::int64_t>());
+    case OpenXLSX::XLValueType::Float:
+        return FormulaEvaluator::formatNumber(val.get<double>());
+    case OpenXLSX::XLValueType::Boolean:
+        return val.get<bool>() ? QStringLiteral("TRUE") : QStringLiteral("FALSE");
+    case OpenXLSX::XLValueType::String:
+        return QString::fromStdString(val.get<std::string>());
+    case OpenXLSX::XLValueType::Error: {
+        const QString errStr = QString::fromStdString(val.get<std::string>()).trimmed();
+        return errStr.isEmpty() ? QStringLiteral("#ERR!") : errStr;
+    }
+    case OpenXLSX::XLValueType::Empty:
+    default:
+        return {};
+    }
+}
+
 } // namespace
 
 bool SheetIO::isCsvFile(const QString& filePath)
@@ -114,13 +159,13 @@ bool SheetIO::isSheetFile(const QString& filePath)
     return isCsvFile(filePath) || isXlsxFile(filePath);
 }
 
-bool SheetIO::loadSheet(const QString& filePath, SheetData& outData, QString* errorOut)
+bool SheetIO::loadSheet(const QString& filePath, SheetData& outData, QString* errorOut, int sheetIndex)
 {
     if (isCsvFile(filePath)) {
         return loadCsv(filePath, outData, errorOut);
     }
     if (isXlsxFile(filePath)) {
-        return loadXlsx(filePath, outData, errorOut);
+        return loadXlsx(filePath, outData, errorOut, sheetIndex);
     }
     if (errorOut) {
         *errorOut = QObject::tr("Unsupported sheet format: \"%1\".").arg(filePath);
@@ -167,6 +212,8 @@ bool SheetIO::loadCsv(const QString& filePath, SheetData& outData, QString* erro
 
     outData = SheetData{};
     outData.sheetName = QFileInfo(filePath).completeBaseName();
+    outData.availableSheets = QStringList{outData.sheetName};
+    outData.activeSheetIndex = 0;
 
     if (text.isEmpty()) {
         normalizeSheetData(outData);
@@ -273,7 +320,7 @@ bool SheetIO::saveCsv(const QString& filePath, const SheetData& data, QString* e
     return true;
 }
 
-bool SheetIO::loadXlsx(const QString& filePath, SheetData& outData, QString* errorOut)
+bool SheetIO::loadXlsx(const QString& filePath, SheetData& outData, QString* errorOut, int sheetIndex)
 {
     outData = SheetData{};
 
@@ -288,7 +335,14 @@ bool SheetIO::loadXlsx(const QString& filePath, SheetData& outData, QString* err
             return true;
         }
 
-        const std::string activeName = sheetNames.front();
+        outData.availableSheets.reserve(static_cast<qsizetype>(sheetNames.size()));
+        for (const std::string& name : sheetNames) {
+            outData.availableSheets.append(QString::fromStdString(name));
+        }
+
+        const int clampedIdx = std::clamp(sheetIndex, 0, static_cast<int>(sheetNames.size()) - 1);
+        outData.activeSheetIndex = clampedIdx;
+        const std::string activeName = sheetNames.at(static_cast<std::size_t>(clampedIdx));
         outData.sheetName = QString::fromStdString(activeName);
 
         auto wks = doc.workbook().worksheet(activeName);
@@ -305,41 +359,7 @@ bool SheetIO::loadXlsx(const QString& filePath, SheetData& outData, QString* err
 
                 for (std::uint16_t c = 1; c <= colCount; ++c) {
                     const auto cell = wks.cell(r, c);
-                    QString text;
-
-                    if (cell.hasFormula()) {
-                        const std::string formula = cell.formula().get();
-                        if (!formula.empty()) {
-                            text = QString::fromStdString(formula);
-                            if (!text.startsWith(QLatin1Char('='))) {
-                                text.prepend(QLatin1Char('='));
-                            }
-                        }
-                    }
-
-                    if (text.isEmpty()) {
-                        const auto& val = cell.value();
-                        switch (val.type()) {
-                        case OpenXLSX::XLValueType::Integer:
-                            text = QString::number(val.get<std::int64_t>());
-                            break;
-                        case OpenXLSX::XLValueType::Float:
-                            text = FormulaEvaluator::formatNumber(val.get<double>());
-                            break;
-                        case OpenXLSX::XLValueType::Boolean:
-                            text = val.get<bool>() ? QStringLiteral("TRUE") : QStringLiteral("FALSE");
-                            break;
-                        case OpenXLSX::XLValueType::String:
-                            text = QString::fromStdString(val.get<std::string>());
-                            break;
-                        case OpenXLSX::XLValueType::Empty:
-                        case OpenXLSX::XLValueType::Error:
-                        default:
-                            break;
-                        }
-                    }
-
-                    destRow[static_cast<qsizetype>(c - 1)] = std::move(text);
+                    destRow[static_cast<qsizetype>(c - 1)] = readOpenXlsxCellText(cell);
                 }
             }
         }
@@ -389,48 +409,97 @@ bool SheetIO::saveXlsx(const QString& filePath, const SheetData& data, QString* 
 
     try {
         OpenXLSX::XLDocument doc;
-        doc.create(tempPath.toStdString());
+        const bool preserveExisting = targetInfo.exists() && targetInfo.isFile() && targetInfo.size() > 0;
+        if (preserveExisting && QFile::copy(filePath, tempPath)) {
+            doc.open(tempPath.toStdString());
+        } else {
+            if (QFile::exists(tempPath)) {
+                QFile::remove(tempPath);
+            }
+            doc.create(tempPath.toStdString(), OpenXLSX::XLForceOverwrite);
+        }
 
         const auto sheetNames = doc.workbook().worksheetNames();
-        auto wks = doc.workbook().worksheet(sheetNames.front());
+        const QString desiredName = sanitizeSheetName(data.sheetName);
+        std::string targetSheetName = sheetNames.empty() ? std::string("Sheet1") : sheetNames.front();
 
-        QString safeSheetName = data.sheetName.trimmed();
-        for (const QChar bad : QStringLiteral("\\/?*[]:")) {
-            safeSheetName.remove(bad);
-        }
-        if (safeSheetName.size() > 31) {
-            safeSheetName = safeSheetName.left(31);
-        }
-        if (!safeSheetName.isEmpty() && safeSheetName.toStdString() != sheetNames.front()) {
-            wks.setName(safeSheetName.toStdString());
+        if (!desiredName.isEmpty() && doc.workbook().worksheetExists(desiredName.toStdString())) {
+            targetSheetName = desiredName.toStdString();
+        } else if (!desiredName.isEmpty() && preserveExisting) {
+            doc.workbook().addWorksheet(desiredName.toStdString());
+            targetSheetName = desiredName.toStdString();
+        } else if (data.activeSheetIndex >= 0
+                   && static_cast<std::size_t>(data.activeSheetIndex) < sheetNames.size()) {
+            targetSheetName = sheetNames.at(static_cast<std::size_t>(data.activeSheetIndex));
         }
 
-        for (qsizetype r = 0; r < data.rows.size(); ++r) {
-            const QVector<QString>& row = data.rows.at(r);
-            for (qsizetype c = 0; c < row.size(); ++c) {
-                const QString& raw = row.at(c);
+        auto wks = doc.workbook().worksheet(targetSheetName);
+        if (!preserveExisting && !desiredName.isEmpty() && desiredName.toStdString() != targetSheetName) {
+            wks.setName(desiredName.toStdString());
+        }
+
+        const std::uint32_t prevRows = wks.rowCount();
+        const std::uint16_t prevCols = wks.columnCount();
+
+        int maxDataCols = data.columnCount;
+        for (const QVector<QString>& row : data.rows) {
+            maxDataCols = std::max(maxDataCols, static_cast<int>(row.size()));
+        }
+
+        const std::uint32_t totalRows = std::max(prevRows, static_cast<std::uint32_t>(data.rows.size()));
+        const std::uint16_t totalCols = std::max(prevCols, static_cast<std::uint16_t>(maxDataCols));
+
+        for (std::uint32_t r = 1; r <= totalRows; ++r) {
+            const qsizetype srcR = static_cast<qsizetype>(r - 1);
+            const bool inNewRows = (srcR < data.rows.size());
+
+            for (std::uint16_t c = 1; c <= totalCols; ++c) {
+                const qsizetype srcC = static_cast<qsizetype>(c - 1);
+                const QString raw = (inNewRows && srcC < data.rows.at(srcR).size())
+                    ? data.rows.at(srcR).at(srcC)
+                    : QString{};
+
                 if (raw.isEmpty()) {
+                    if (r <= prevRows && c <= prevCols) {
+                        auto existingCell = wks.cell(r, c);
+                        if (!existingCell.empty()) {
+                            existingCell.clear(OpenXLSX::XLKeepCellStyle);
+                        }
+                    }
                     continue;
                 }
 
-                auto cell = wks.cell(
-                    static_cast<std::uint32_t>(r + 1),
-                    static_cast<std::uint16_t>(c + 1));
+                auto cell = wks.cell(r, c);
+                if (preserveExisting && cell.hasFormula()) {
+                    cell.clear(OpenXLSX::XLKeepCellStyle);
+                }
 
                 const QString trimmed = raw.trimmed();
                 if (trimmed.startsWith(QLatin1Char('='))) {
                     const QString expr = trimmed.mid(1).trimmed();
                     if (!expr.isEmpty()) {
-                        // Store evaluated numeric value as cached result, then attach standard OOXML formula.
                         const FormulaEvaluator::EvalResult eval = FormulaEvaluator::evaluateCell(
-                            static_cast<int>(r),
-                            static_cast<int>(c),
+                            static_cast<int>(srcR),
+                            static_cast<int>(srcC),
                             lookup);
-                        if (eval.isNumeric && !eval.isError) {
+                        if (eval.isBoolean) {
+                            cell.value() = (std::abs(eval.numericValue) > 1e-12);
+                        } else if (eval.isNumeric && !eval.isError) {
                             cell.value() = eval.numericValue;
+                        } else if (!eval.displayText.isEmpty()) {
+                            cell.value() = eval.displayText.toStdString();
                         }
                         cell.formula().set(expr.toStdString());
                     }
+                    continue;
+                }
+
+                if (trimmed.compare(QStringLiteral("TRUE"), Qt::CaseInsensitive) == 0) {
+                    cell.value() = true;
+                    continue;
+                }
+                if (trimmed.compare(QStringLiteral("FALSE"), Qt::CaseInsensitive) == 0) {
+                    cell.value() = false;
                     continue;
                 }
 
@@ -457,7 +526,6 @@ bool SheetIO::saveXlsx(const QString& filePath, const SheetData& data, QString* 
         return false;
     }
 
-    // Atomic same-directory rename on POSIX (Fedora Linux).
     const QByteArray srcUtf8 = tempPath.toUtf8();
     const QByteArray dstUtf8 = filePath.toUtf8();
     if (std::rename(srcUtf8.constData(), dstUtf8.constData()) != 0) {
@@ -489,8 +557,44 @@ QString SheetIO::extractCsvTextForIndex(const QString& filePath)
             }
         }
         if (!nonEmpty.isEmpty()) {
-            lines.append(nonEmpty.join(QStringLiteral(" | ")));
+            // Separate cells with tab so adjacent bracketed cells cannot synthesize [[a | b]].
+            lines.append(nonEmpty.join(QLatin1Char('\t')));
         }
     }
     return lines.join(QLatin1Char('\n'));
+}
+
+QString SheetIO::extractXlsxTextForIndex(const QString& filePath)
+{
+    try {
+        OpenXLSX::XLDocument doc;
+        doc.open(filePath.toStdString());
+
+        QStringList lines;
+        const auto sheetNames = doc.workbook().worksheetNames();
+        for (const std::string& name : sheetNames) {
+            lines.append(QString::fromStdString(name));
+            auto wks = doc.workbook().worksheet(name);
+            const std::uint32_t rowCount = std::min<std::uint32_t>(wks.rowCount(), 2000);
+            const std::uint16_t colCount = std::min<std::uint16_t>(wks.columnCount(), 100);
+
+            for (std::uint32_t r = 1; r <= rowCount; ++r) {
+                QStringList rowFields;
+                for (std::uint16_t c = 1; c <= colCount; ++c) {
+                    const QString text = readOpenXlsxCellText(wks.cell(r, c)).trimmed();
+                    if (!text.isEmpty()) {
+                        rowFields.append(text);
+                    }
+                }
+                if (!rowFields.isEmpty()) {
+                    lines.append(rowFields.join(QLatin1Char('\t')));
+                }
+            }
+        }
+
+        doc.close();
+        return lines.join(QLatin1Char('\n'));
+    } catch (...) {
+        return {};
+    }
 }

@@ -1,9 +1,51 @@
 #include "SheetUndoCommands.h"
 
+#include "FormulaEvaluator.h"
 #include "SheetModel.h"
 
 #include <algorithm>
 #include <utility>
+
+namespace {
+
+QVector<SheetCellChange> collectFormulaShifts(const SheetModel* model,
+                                              int skipRow,
+                                              int skipCol,
+                                              int rowThreshold,
+                                              int rowDelta,
+                                              int colThreshold,
+                                              int colDelta)
+{
+    QVector<SheetCellChange> shifts;
+    if (!model) {
+        return shifts;
+    }
+
+    const int rows = model->rowCount();
+    const int cols = model->columnCount();
+    for (int r = 0; r < rows; ++r) {
+        if (r == skipRow) {
+            continue;
+        }
+        for (int c = 0; c < cols; ++c) {
+            if (c == skipCol) {
+                continue;
+            }
+            const QString raw = model->rawValue(r, c);
+            if (!raw.trimmed().startsWith(QLatin1Char('='))) {
+                continue;
+            }
+            const QString shifted = FormulaEvaluator::shiftFormulaReferences(
+                raw, rowThreshold, rowDelta, colThreshold, colDelta);
+            if (shifted != raw) {
+                shifts.append(SheetCellChange{r, c, raw, shifted});
+            }
+        }
+    }
+    return shifts;
+}
+
+} // namespace
 
 SetCellCommand::SetCellCommand(SheetModel* model,
                                int row,
@@ -173,6 +215,14 @@ void InsertRowCommand::undo()
         return;
     }
     m_model->removeRowDirect(m_row, true);
+    if (!m_formulaShifts.isEmpty()) {
+        QVector<SheetCellChange> restore;
+        restore.reserve(m_formulaShifts.size());
+        for (const SheetCellChange& ch : m_formulaShifts) {
+            restore.append(SheetCellChange{ch.row, ch.col, ch.newValue, ch.oldValue});
+        }
+        m_model->applyRawCellsBatchDirect(restore);
+    }
     if (m_createdInitialColumn) {
         m_model->trimTrailingColumnsDirect(0);
     }
@@ -183,9 +233,23 @@ void InsertRowCommand::redo()
     if (!m_model) {
         return;
     }
-    m_createdInitialColumn = (m_model->columnCount() == 0);
-    m_row = std::clamp(m_row, 0, m_model->rowCount());
+    if (!m_capturedShifts) {
+        m_createdInitialColumn = (m_model->columnCount() == 0);
+        m_row = std::clamp(m_row, 0, m_model->rowCount());
+        m_formulaShifts = collectFormulaShifts(m_model, -1, -1, m_row, +1, 0, 0);
+        m_capturedShifts = true;
+    }
+
     m_model->insertRowDirect(m_row, m_initialValues);
+    if (!m_formulaShifts.isEmpty()) {
+        QVector<SheetCellChange> apply;
+        apply.reserve(m_formulaShifts.size());
+        for (const SheetCellChange& ch : m_formulaShifts) {
+            const int destRow = (ch.row >= m_row) ? (ch.row + 1) : ch.row;
+            apply.append(SheetCellChange{destRow, ch.col, ch.oldValue, ch.newValue});
+        }
+        m_model->applyRawCellsBatchDirect(apply);
+    }
 }
 
 RemoveRowCommand::RemoveRowCommand(SheetModel* model, int row, const QString& text)
@@ -201,6 +265,14 @@ void RemoveRowCommand::undo()
         return;
     }
     m_model->insertRowDirect(m_row, m_savedRow);
+    if (!m_formulaShifts.isEmpty()) {
+        QVector<SheetCellChange> restore;
+        restore.reserve(m_formulaShifts.size());
+        for (const SheetCellChange& ch : m_formulaShifts) {
+            restore.append(SheetCellChange{ch.row, ch.col, ch.newValue, ch.oldValue});
+        }
+        m_model->applyRawCellsBatchDirect(restore);
+    }
 }
 
 void RemoveRowCommand::redo()
@@ -210,9 +282,20 @@ void RemoveRowCommand::redo()
     }
     if (!m_captured) {
         m_savedRow = m_model->rowValues(m_row);
+        m_formulaShifts = collectFormulaShifts(m_model, m_row, -1, m_row, -1, 0, 0);
         m_captured = true;
     }
+
     m_model->removeRowDirect(m_row, false);
+    if (!m_formulaShifts.isEmpty()) {
+        QVector<SheetCellChange> apply;
+        apply.reserve(m_formulaShifts.size());
+        for (const SheetCellChange& ch : m_formulaShifts) {
+            const int destRow = (ch.row > m_row) ? (ch.row - 1) : ch.row;
+            apply.append(SheetCellChange{destRow, ch.col, ch.oldValue, ch.newValue});
+        }
+        m_model->applyRawCellsBatchDirect(apply);
+    }
 }
 
 InsertColumnCommand::InsertColumnCommand(SheetModel* model,
@@ -232,6 +315,14 @@ void InsertColumnCommand::undo()
         return;
     }
     m_model->removeColumnDirect(m_col, true);
+    if (!m_formulaShifts.isEmpty()) {
+        QVector<SheetCellChange> restore;
+        restore.reserve(m_formulaShifts.size());
+        for (const SheetCellChange& ch : m_formulaShifts) {
+            restore.append(SheetCellChange{ch.row, ch.col, ch.newValue, ch.oldValue});
+        }
+        m_model->applyRawCellsBatchDirect(restore);
+    }
     if (m_createdInitialRow) {
         m_model->trimTrailingRowsDirect(0);
     }
@@ -242,9 +333,23 @@ void InsertColumnCommand::redo()
     if (!m_model) {
         return;
     }
-    m_createdInitialRow = (m_model->rowCount() == 0);
-    m_col = std::clamp(m_col, 0, m_model->columnCount());
+    if (!m_capturedShifts) {
+        m_createdInitialRow = (m_model->rowCount() == 0);
+        m_col = std::clamp(m_col, 0, m_model->columnCount());
+        m_formulaShifts = collectFormulaShifts(m_model, -1, -1, 0, 0, m_col, +1);
+        m_capturedShifts = true;
+    }
+
     m_model->insertColumnDirect(m_col, m_initialValues);
+    if (!m_formulaShifts.isEmpty()) {
+        QVector<SheetCellChange> apply;
+        apply.reserve(m_formulaShifts.size());
+        for (const SheetCellChange& ch : m_formulaShifts) {
+            const int destCol = (ch.col >= m_col) ? (ch.col + 1) : ch.col;
+            apply.append(SheetCellChange{ch.row, destCol, ch.oldValue, ch.newValue});
+        }
+        m_model->applyRawCellsBatchDirect(apply);
+    }
 }
 
 RemoveColumnCommand::RemoveColumnCommand(SheetModel* model, int col, const QString& text)
@@ -260,6 +365,14 @@ void RemoveColumnCommand::undo()
         return;
     }
     m_model->insertColumnDirect(m_col, m_savedColumn);
+    if (!m_formulaShifts.isEmpty()) {
+        QVector<SheetCellChange> restore;
+        restore.reserve(m_formulaShifts.size());
+        for (const SheetCellChange& ch : m_formulaShifts) {
+            restore.append(SheetCellChange{ch.row, ch.col, ch.newValue, ch.oldValue});
+        }
+        m_model->applyRawCellsBatchDirect(restore);
+    }
 }
 
 void RemoveColumnCommand::redo()
@@ -269,7 +382,18 @@ void RemoveColumnCommand::redo()
     }
     if (!m_captured) {
         m_savedColumn = m_model->columnValues(m_col);
+        m_formulaShifts = collectFormulaShifts(m_model, -1, m_col, 0, 0, m_col, -1);
         m_captured = true;
     }
+
     m_model->removeColumnDirect(m_col, false);
+    if (!m_formulaShifts.isEmpty()) {
+        QVector<SheetCellChange> apply;
+        apply.reserve(m_formulaShifts.size());
+        for (const SheetCellChange& ch : m_formulaShifts) {
+            const int destCol = (ch.col > m_col) ? (ch.col - 1) : ch.col;
+            apply.append(SheetCellChange{ch.row, destCol, ch.oldValue, ch.newValue});
+        }
+        m_model->applyRawCellsBatchDirect(apply);
+    }
 }

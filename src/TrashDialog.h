@@ -22,6 +22,10 @@ public:
                                 const QString& absFilePath,
                                 QString* trashedPathOut = nullptr,
                                 QString* errorOut = nullptr);
+    static bool movePathToTrash(const QString& vaultPath,
+                                const QString& absPath,
+                                QString* trashedPathOut = nullptr,
+                                QString* errorOut = nullptr);
 
 signals:
     void fileRestored(const QString& restoredAbsPath);
