@@ -26,11 +26,11 @@ int main(int argc, char* argv[])
 
     const QString savedTheme = QSettings().value(QStringLiteral("appearance/themeMode"), QStringLiteral("system")).toString();
     if (savedTheme == QStringLiteral("light")) {
-        NotionTheme::setThemeMode(NotionThemeMode::Light);
+        NotionTheme::setThemeMode(NotionTheme::ThemeMode::Light);
     } else if (savedTheme == QStringLiteral("dark")) {
-        NotionTheme::setThemeMode(NotionThemeMode::Dark);
+        NotionTheme::setThemeMode(NotionTheme::ThemeMode::Dark);
     } else {
-        NotionTheme::setThemeMode(NotionThemeMode::System);
+        NotionTheme::setThemeMode(NotionTheme::ThemeMode::System);
     }
 
     QFont uiFont(NotionTheme::preferredProseFontFamily());
